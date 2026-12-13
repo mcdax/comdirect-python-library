@@ -328,6 +328,16 @@ grant_type=refresh_token
 refresh_token=1234567890_Refresh-Token__1234567890
 ```
 
+**Error responses**: neither the PDF nor the Swagger documents them. The
+library follows RFC 6749 §5.2 / RFC 6750 §3.1 (not verified against
+production): `invalid_grant` (and `401` with `invalid_token` or without an
+error code) means the refresh token is dead → new login. `invalid_client`,
+`unauthorized_client`, `invalid_request` etc. say nothing about the refresh
+token → it is kept. Because refresh tokens are single-use, a refresh whose
+answer was lost (read timeout, connection reset after sending, `5xx`, `408`,
+unparseable `200`) is **not** repeated automatically: the server may already
+have rotated the token.
+
 **Response** (200 OK):
 ```json
 {

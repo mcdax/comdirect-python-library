@@ -8,41 +8,99 @@ All notable changes to this project are documented here. The format follows
 
 First release after 0.1.0. Compared with the published 0.1.0 wheel:
 
+### Migrating from 0.1.0
+
+- **Token file**: files written by 0.1.x are ignored → the first start needs
+  **one new push-TAN**, then the file is rewritten in the new format.
+- **Datetimes**: `get_token_expiry()` returned a *naive local* time in 0.1.0
+  (`datetime.now() + expires_in`); it is now **UTC-aware**. Comparing it with
+  a naive `datetime.now()` raises `TypeError` — use
+  `datetime.now(timezone.utc)`. Model timestamps are UTC-aware too.
+- **Reauth callback**: the reason `"api_request_unauthorized"` (0.1.0: a
+  request got `401` and the refresh failed) no longer exists — that case now
+  reports `"token_refresh_failed"`. New reason `"refresh_outcome_unknown"`
+  (tokens kept, see below). 0.1.0 called the callback without awaiting a
+  returned coroutine; it is now awaited (any awaitable) in its own task, and
+  the failing request no longer waits for it.
+- **Dependencies**: 0.1.0 declared `pydantic>=2,<3` without using it; 0.2.0
+  depends on `httpx` (0.27–0.28) only. Declare `pydantic` yourself if your
+  application relied on it being installed transitively.
+- **Exceptions**: `TokenStorageError` derived from `Exception` in 0.1.0 and
+  now from `ComdirectAPIError` (an `except ComdirectAPIError` now also
+  catches storage errors). `NetworkTimeoutError` is a `TransportError`,
+  `AccountNotFoundError` a `NotFoundError` (both still `ComdirectAPIError`).
+  Responses 0.1.0 did not map surfaced as raw `httpx` exceptions; now:
+
+  | Situation | 0.1.0 | 0.2.0 |
+  |---|---|---|
+  | API `401` | refresh + retry; refresh failure → tokens cleared, callback `"api_request_unauthorized"`, `TokenExpiredError` | one coordinated refresh + one retry; second `401` → `TokenExpiredError`, tokens kept |
+  | API `404` | transactions: `AccountNotFoundError`; others: `httpx.HTTPStatusError` | `AccountNotFoundError` (account endpoints) / `NotFoundError` |
+  | API `422` | `ValidationError` | `ValidationError` with `BusinessMessage`s |
+  | API other `4xx` (`403`, `406`, ...) | `httpx.HTTPStatusError` | `ValidationError` |
+  | API `429` | `httpx.HTTPStatusError` | `RateLimitError` (`retry_after`) |
+  | API `500` / other `5xx` | `ServerError` / `httpx.HTTPStatusError` | `ServerError` |
+  | `3xx`, unexpected `2xx`, non-JSON or malformed body | `httpx.HTTPStatusError` / treated as success / `KeyError`, `JSONDecodeError` | `ResponseFormatError` |
+  | timeout | `NetworkTimeoutError` | `NetworkTimeoutError` (`request_sent` tells whether it was sent) |
+  | other transport errors | raw `httpx` exception | `TransportError` |
+  | login: `401` password grant / other `4xx` | `AuthenticationError` | `AuthenticationError` (step 4b: `SessionActivationError`) |
+  | login: `429` / `5xx` | `AuthenticationError` | `RateLimitError` / `ServerError` |
+  | refresh `401` | tokens cleared, callback `"token_refresh_failed"` | `invalid_token`/no code → same; `invalid_client` etc. → `AuthenticationError`, tokens kept |
+  | refresh `400 invalid_grant` | `refresh_token()` → `False`, tokens kept (background loop then cleared them and stopped) | tokens cleared, callback, `TokenExpiredError` |
+  | refresh timeout / `5xx` / `408` / malformed `200` | `False`; background loop cleared the tokens, called `"automatic_refresh_failed"` and stopped | `RefreshOutcomeUnknownError`, tokens kept, not resent automatically, callback `"refresh_outcome_unknown"` |
+  | refresh connect error | raw `httpx.ConnectError` (background loop retried every 10 s) | retried twice, then shared retry block; tokens kept |
+  | refresh `429` | `False`; background loop cleared the tokens and stopped | retried twice (`Retry-After`), then shared retry block; tokens kept |
+  | any call after `close()` | not checked | `ClientClosedError` |
+
 ### ⚠️ Breaking / behaviour changes
 
 - **Token file format changed (version 2).** Token files are now versioned
   and bound to `client_id`, username and API origin. Files written by 0.1.x
-  (or for other credentials/origins) are **ignored** with an info log, so the
-  first start after upgrading needs **one new push-TAN**; the file is then
-  rewritten in the new format.
+  (or for other credentials/origins) are **ignored** with an info log.
 - Token files with group/other permissions, another owner, or a symlink at
   the path are no longer loaded (warning → new login, which rewrites the file
-  with `0600`).
+  with `0600`). A FIFO/special file at the token or lock path is rejected.
+  A relative `token_storage_path` is resolved once at construction.
 - One token file can only be used by one client at a time: the client holds
   an exclusive lock on `<file>.lock` until `close()`; a second user gets
   `TokenStorageLockedError` at construction.
 - `base_url` must use `https`; plain `http` needs `allow_insecure_http=True`.
   User info, query strings and fragments in `base_url` are rejected.
 - Timing parameters are validated (`ValueError` for e.g.
-  `token_refresh_threshold_seconds=0` or a poll interval longer than the TAN
-  timeout).
+  `token_refresh_threshold_seconds=0`, or a poll interval that is not
+  shorter than the TAN timeout).
+- The TAN timeout is a hard deadline for the polling phase: a running poll
+  is cancelled when it expires and a later approval is not accepted.
 - `get_transactions()` now sends `paging-count=500` by default (0.1.0 sent
   none → server default of 20 rows). Pass `paging_count=None` for the old
   behaviour.
 - A failed `authenticate()` no longer clears existing tokens.
-- Transient refresh failures (timeouts, connection errors, `429`, `5xx`) no
-  longer delete the tokens or call the reauth callback; only a rejected
-  refresh token does. In that case requests raise the transport/server error
-  instead of `TokenExpiredError` once the access token has expired.
-- Auth-flow `429`/`5xx` responses raise `RateLimitError` / `ServerError`
-  (previously `AuthenticationError`); transport failures other than timeouts
-  raise `TransportError` instead of a raw `httpx` exception.
+- Refresh failures are classified (see the table): only a rejected refresh
+  token drops the tokens. A refresh that may have been processed raises
+  `RefreshOutcomeUnknownError` and is never resent automatically (comdirect
+  refresh tokens are single-use); `refresh_token()` resends explicitly.
+  Failures that did not reach the server back off with a retry block shared
+  by all callers and the background loop.
+- `logout()` returns `True` only when the server confirms with `200`/`204`
+  (a `401` is no confirmation); it raises `TokenStorageError` if the token
+  file cannot be deleted (local memory is cleared anyway).
+- After `close()` every method, including `refresh_token()`, raises
+  `ClientClosedError`.
+- `fetch_all_booked_transactions()` raises `ResponseFormatError` when the
+  server returns a page for another offset, a page brings no new rows or the
+  page limit is reached (no silently incomplete lists).
+- Malformed list items raise `ResponseFormatError` instead of
+  `KeyError`/`decimal.InvalidOperation`; non-finite amounts are rejected.
+- Document downloads never return JSON bodies, even with `accept="*/*"`.
+- Auth responses are validated: `expires_in` must be an integer in
+  1–86400 s, the challenge/activation answers must belong to our session and
+  activation must report `sessionTanActive: true`.
 - Redirects, unexpected `2xx` statuses and non-JSON or malformed bodies raise
-  `ResponseFormatError` instead of being treated as success or surfacing as
-  `KeyError`/`JSONDecodeError`.
+  `ResponseFormatError` instead of being treated as success.
 - `AccountBalance.account` is `Optional[Account]` (it is `None` with
   `with_attributes=False`; 0.1.0 crashed with `KeyError`).
 - An invalid `bookingDate` now yields `None` instead of raising `ValueError`.
+- Model `repr()`s mask identifiers and hide personal data (attributes keep
+  the full values).
 - Session id is a 32-character hex string (`uuid4().hex`, PDF §1.2.2) and
   request ids are unique per session.
 
@@ -52,7 +110,8 @@ First release after 0.1.0. Compared with the published 0.1.0 wheel:
   messages (PostBox list + document download) and reports (`allbalances`)
   read endpoints.
 - `fetch_all_booked_transactions()` — walks every booked transaction using
-  `paging.matches`, de-duplicates by reference and cannot loop forever.
+  `paging.matches` and `paging.index`, de-duplicates by reference (rows
+  without reference by content) and cannot loop forever.
 - Keyword-only `min_booking_date`, `max_booking_date`, `paging_count` on
   `get_transactions()` (positional parameters unchanged from 0.1.0).
 - Keyword-only constructor parameters `tan_status_callback`,
@@ -61,11 +120,12 @@ First release after 0.1.0. Compared with the published 0.1.0 wheel:
 - `logout()` — revokes the tokens via `DELETE /oauth/revoke` and deletes
   them locally.
 - Exceptions: `TransportError` (base of `NetworkTimeoutError`),
-  `RateLimitError` (`retry_after`), `ResponseFormatError`, `NotFoundError`
-  (base of `AccountNotFoundError`), `TokenStorageLockedError`; every library
-  exception (including `TokenStorageError`) derives from `ComdirectAPIError`
-  and carries `status_code` and structured `BusinessMessage`s.
-- Typed dates in brokerage models, `Order.subOrders`, instrument
+  `RateLimitError` (`retry_after`), `RefreshOutcomeUnknownError`,
+  `ClientClosedError`, `ResponseFormatError`, `NotFoundError` (base of
+  `AccountNotFoundError`), `TokenStorageLockedError`; every library exception
+  carries `status_code` and structured `BusinessMessage`s.
+- Typed dates in brokerage models (timestamps normalized to UTC),
+  `Order.subOrders`, instrument
   `staticData`/`orderDimensions`/`fundsDistribution`/`derivativeData`,
   `.raw` source dicts, `Transaction.valuta_date`.
 - `py.typed` marker; `__version__` read from package metadata.
@@ -74,29 +134,35 @@ First release after 0.1.0. Compared with the published 0.1.0 wheel:
 
 - Token file writes use a unique `mkstemp` temp file (`0600`), `fsync` and
   `os.replace` — no predictable `.tmp` name that could be pre-created as a
-  symlink.
+  symlink. Reads cannot block on a FIFO.
 - `401` responses trigger exactly one coordinated refresh and one retry.
-- Concurrent requests share a single refresh; refresh results are discarded
-  if a newer login replaced the tokens meanwhile.
-- The reauth callback runs exactly once per rejected refresh token and can
-  no longer delete tokens obtained afterwards.
+- Concurrent requests share a single refresh; a refresh scheduled for tokens
+  that a login replaced meanwhile sends nothing, and its result is never
+  applied to newer tokens.
+- The reauth callback runs exactly once per rejected refresh token or
+  unknown outcome and can no longer delete tokens obtained afterwards.
 - Concurrent `authenticate()` calls share one login (one TAN).
+- `logout()` is serialized with login and refresh: it awaits a running
+  refresh and revokes the newest token, refreshes an expired access token
+  before revoking, clears local state even when cancelled, and a login
+  started meanwhile survives it.
+- `close()` awaits a refresh already on the wire (bounded) so the rotated
+  token is saved before the file lock is released; nothing touches the file
+  afterwards.
 - The background refresh starts after restoring tokens and after explicit
-  refreshes, and survives transient errors with capped backoff.
-- Push-TAN polling evaluates non-200 answers, honours `Retry-After`, caps each
-  request's timeout at the remaining TAN time and only follows same-origin
-  polling links.
-- Auth responses are validated (status, `token_type`, non-empty tokens,
-  positive `expires_in`); redirects are never followed.
-- Document downloads only return `200` responses whose content type matches
-  the `Accept` header.
+  refreshes, keeps running after a rejected token or a re-login from the
+  reauth callback, and wakes up when the token expiry changes.
+- Push-TAN polling evaluates non-200 answers, honours `Retry-After`, enforces
+  the TAN deadline and only follows same-origin polling links.
+- Server-supplied values (OAuth error codes, TAN types/statuses, content
+  types, instrument lookups) are no longer echoed into exception messages.
 - Brokerage filters use the Swagger names `isin`/`wkn` (were `ISIN`/`WKN`).
 - IDs are percent-encoded in URL paths; identifiers are masked in logs.
 
 ### Changed
 
 - Packaging uses PEP 621 metadata (Poetry 2.5.3 lock), supports Python
-  3.9–3.14 and `httpx` 0.27–0.28.
+  3.9–3.14 and `httpx` 0.27–0.28; the unused `pydantic` dependency is gone.
 - CI: SHA-pinned actions, Python 3.9–3.14 matrix, coverage gate (85 %),
   wheel install smoke test; Dependabot for pip/Poetry and GitHub Actions.
 
