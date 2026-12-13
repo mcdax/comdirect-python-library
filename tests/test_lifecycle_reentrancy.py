@@ -1,5 +1,5 @@
-"""Lifecycle reentrancy: logins during logout, close()/logout() from reauth
-callbacks and close() racing a logout that already began."""
+"""Lifecycle reentrancy: logins during logout, close()/logout() and reauth
+callbacks, close() racing a logout that already began."""
 
 import asyncio
 
@@ -88,102 +88,63 @@ async def test_cancelled_caller_still_gets_cancelled_error_when_logout_aborts_th
 
 
 # ---------------------------------------------------------------------------
-# M2: close()/logout() from a reauth callback
+# M2: close()/logout() cannot be awaited inside a reauth callback
 # ---------------------------------------------------------------------------
 
 
-async def test_external_close_with_callback_closing_in_finally(
-    fake: FakeComdirect, make_client
-) -> None:
-    client = make_client()
-
-    async def reauth(reason: str) -> None:
-        try:
-            await asyncio.Event().wait()
-        finally:
-            await client.close()
-
-    await start_waiting_callback(fake, client, reauth)
-    await asyncio.wait_for(client.close(), 2)
-    await asyncio.wait_for(settle_callbacks(client), 2)
-
-
-async def test_external_logout_with_callback_logging_out_in_finally(
-    fake: FakeComdirect, make_client
-) -> None:
-    client = make_client()
-
-    async def reauth(reason: str) -> None:
-        try:
-            await asyncio.Event().wait()
-        finally:
-            await client.logout()
-
-    await start_waiting_callback(fake, client, reauth)
-    assert await asyncio.wait_for(client.logout(), 2) is False
-    await asyncio.wait_for(settle_callbacks(client), 2)
-    assert not client.is_authenticated()
-
-
-async def test_external_logout_with_callback_closing_in_finally(
-    fake: FakeComdirect, make_client
-) -> None:
-    client = make_client()
-
-    async def reauth(reason: str) -> None:
-        try:
-            await asyncio.Event().wait()
-        finally:
-            await client.close()
-
-    await start_waiting_callback(fake, client, reauth)
-    assert await asyncio.wait_for(client.logout(), 2) is False
-    await asyncio.wait_for(client.close(), 2)  # the close the callback started
-    await asyncio.wait_for(settle_callbacks(client), 2)
-    with pytest.raises(ClientClosedError):
-        await client.authenticate()
-
-
-async def test_external_close_with_callback_logging_out_in_finally(
+async def test_close_and_logout_inside_the_reauth_callback_raise(
     fake: FakeComdirect, make_client
 ) -> None:
     client = make_client()
     errors: list[str] = []
 
     async def reauth(reason: str) -> None:
-        try:
-            await asyncio.Event().wait()
-        finally:
+        for method in (client.close, client.logout):
             try:
-                await client.logout()
-            except ClientClosedError:
-                errors.append("closed")
+                await method()
+            except RuntimeError as e:
+                errors.append(str(e))
 
     await start_waiting_callback(fake, client, reauth)
-    await asyncio.wait_for(client.close(), 2)
     await asyncio.wait_for(settle_callbacks(client), 2)
-    assert errors == ["closed"]
+    assert len(errors) == 2
+    assert "close() cannot be awaited inside the reauth callback" in errors[0]
+    assert "asyncio.create_task(client.logout())" in errors[1]
+    await client.authenticate()  # the client is still open and usable
+    assert client.is_authenticated()
 
 
-async def test_close_from_a_callback_does_not_cancel_that_callback(
-    fake: FakeComdirect, make_client
+@pytest.mark.parametrize("await_task", [False, True])
+async def test_callback_may_schedule_close_as_a_task(
+    fake: FakeComdirect, make_client, await_task: bool
 ) -> None:
+    """close() in its own task cancels the callback, but the cleanup completes
+    (also when the callback awaits that task)."""
     client = make_client()
-    after: list[str] = []
 
     async def reauth(reason: str) -> None:
-        await client.close()
-        after.append("closed")
+        task = asyncio.create_task(client.close())
+        if await_task:
+            await task
 
-    client.register_reauth_callback(reauth)
-    await login(client)
-    await client._stop_refresh_task()
-    fake.refresh_tokens.clear()
-    assert await client.refresh_token() is False
+    await start_waiting_callback(fake, client, reauth)
     await asyncio.wait_for(settle_callbacks(client), 2)
-    assert after == ["closed"]
+    await asyncio.wait_for(client.close(), 2)  # joins the scheduled cleanup
     with pytest.raises(ClientClosedError):
-        await client.get_account_balances()
+        await client.authenticate()
+
+
+async def test_callback_may_schedule_logout_as_a_task(fake: FakeComdirect, make_client) -> None:
+    client = make_client()
+    scheduled: list[asyncio.Task[bool]] = []
+
+    async def reauth(reason: str) -> None:
+        scheduled.append(asyncio.create_task(client.logout()))
+
+    await start_waiting_callback(fake, client, reauth)
+    assert await asyncio.wait_for(scheduled[0], 2) is False  # tokens were already dropped
+    await client.authenticate()  # a stale-callback check does not block a later login
+    assert client.is_authenticated()
 
 
 # ---------------------------------------------------------------------------
@@ -203,31 +164,3 @@ async def test_close_lets_a_started_logout_refresh_and_revoke(
     assert refreshes(fake) == 1
     assert fake.count("DELETE", "/oauth/revoke") == 1
     assert not client.is_authenticated()
-
-
-async def test_close_lets_a_logout_inside_a_callback_finish(
-    fake: FakeComdirect, make_client
-) -> None:
-    client = make_client()
-    revoke_gate = asyncio.Event()
-    results: list[bool] = []
-
-    async def gated_revoke(request: httpx.Request) -> httpx.Response:
-        await revoke_gate.wait()
-        return httpx.Response(204)
-
-    async def reauth(reason: str) -> None:
-        results.append(await client.logout())
-
-    client.register_reauth_callback(reauth)
-    await login(client)
-    await client._stop_refresh_task()
-    fake.push("DELETE /oauth/revoke", gated_revoke)
-    client._schedule_reauth("refresh_outcome_unknown")
-    await asyncio.sleep(0.01)  # callback's logout waits on the revoke
-    closing = asyncio.ensure_future(client.close())
-    await asyncio.sleep(0.01)
-    revoke_gate.set()
-    await asyncio.wait_for(closing, 2)
-    await asyncio.wait_for(settle_callbacks(client), 2)
-    assert results == [True]

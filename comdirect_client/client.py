@@ -55,10 +55,10 @@ Lifecycle state machine
   ClientClosedError.
 * **Reauth callback**: own task, no lock held, once per rejected token or
   unknown outcome (also one loaded from the token file, as long as those
-  tokens are current — any new generation drops it). ``close()`` awaited in
-  the callback does not cancel it; ``close()``/``logout()`` awaited in a
-  callback that a running close/logout waits for return at once (logout:
-  ``False``; during close ``logout()`` raises ClientClosedError).
+  tokens are current — any new generation drops it). It may call
+  ``authenticate()``. Awaiting ``close()`` or ``logout()`` inside it raises
+  :class:`RuntimeError` (both wait for the callback); schedule them with
+  ``asyncio.create_task()`` instead.
 """
 
 import asyncio
@@ -317,7 +317,6 @@ class ComdirectClient:
         # starting/applying a login; every logout starts a new epoch.
         self._closed = False
         self._close_task: asyncio.Future[None] | None = None
-        self._close_spared: asyncio.Future[None] | None = None  # callback that closed
         self._logout_active = False
         self._logout_epoch = 0
         self._lifecycle: asyncio.Lock | None = None
@@ -367,30 +366,24 @@ class ComdirectClient:
         cancelling a caller does not abort it. A logout that already began
         finishes first (including its refresh and revoke); a refresh on the
         wire is awaited (at most ``timeout_seconds`` + 1 s, else it stays an
-        unknown outcome) before the file is released. Called from a reauth
-        callback, the callback is not cancelled; if a running close/logout
-        waits for that callback, the call returns at once. Afterwards network
-        operations raise :class:`ClientClosedError` (see the module docstring).
+        unknown outcome) before the file is released. Afterwards network
+        operations raise :class:`ClientClosedError`. Raises
+        :class:`RuntimeError` if awaited inside the reauth callback (see the
+        module docstring).
         """
-        callback = self._current_callback_task()
+        self._reject_inside_reauth_callback("close")
         if self._close_task is None:
             self._closed = True
             self._notify_state_change()
-            self._close_spared = callback  # a callback that closes is not cancelled
-            self._close_task = asyncio.ensure_future(self._shutdown(spare=callback))
+            self._close_task = asyncio.ensure_future(self._shutdown())
             self._close_task.add_done_callback(_consume_exception)
-        if callback is not None and (callback is not self._close_spared or self._logout_active):
-            # The running close()/logout() waits for this callback; waiting
-            # here would wait for ourselves. The cleanup continues without us.
-            return
         await asyncio.shield(self._close_task)
 
-    async def _shutdown(self, *, spare: "asyncio.Future[None] | None") -> None:
+    async def _shutdown(self) -> None:
         try:
             # A logout that already began finishes first (with its refresh and revoke).
             async with self._lifecycle_lock():
-                callbacks = [t for t in self._reauth_tasks if t is not spare]
-                await _cancel_and_wait(self._refresh_task, self._auth_task, *callbacks)
+                await _cancel_and_wait(self._refresh_task, self._auth_task, *self._reauth_tasks)
                 await self._settle_refresh()
         finally:
             # From now on nothing touches the file (another client may own it).
@@ -420,21 +413,15 @@ class ComdirectClient:
         may then still be valid server-side until it expires. Local state is
         cleared in every case, also on errors and cancellation. Raises
         :class:`TokenStorageError` if the token file cannot be deleted. A
-        :meth:`close` that starts meanwhile waits for it. Called from a
-        reauth callback while another logout runs, it returns ``False`` at
-        once (that logout clears everything).
+        :meth:`close` that starts meanwhile waits for it. Raises
+        :class:`RuntimeError` if awaited inside the reauth callback.
         """
         self._check_open()
-        if self._logout_active and self._current_callback_task() is not None:
-            # Called from a callback that the running logout waits for.
-            logger.info("logout() from a reauth callback while logging out: already running")
-            return False
+        self._reject_inside_reauth_callback("logout")
         async with self._lifecycle_lock():
             self._check_open()
             self._logout_active = True
             self._logout_epoch += 1
-            if self._reauth_epoch() is not None:
-                _reauth_origin.set((self, self._logout_epoch))  # our own callback may log in
             # Captured and detached before the first await: a login requested
             # from now on is a new one that starts after this logout.
             tasks = (self._refresh_task, self._auth_task, *self._reauth_tasks)
@@ -527,8 +514,7 @@ class ComdirectClient:
 
         Raises :class:`AuthenticationError` without contacting the server if
         called from a reauth callback that was scheduled before a
-        :meth:`logout` (unless that callback ran the logout itself), so a
-        stale callback cannot undo a logout.
+        :meth:`logout`, so a stale callback cannot undo a logout.
         """
         self._check_open()
         if self._reauth_epoch() not in (None, self._logout_epoch):
@@ -1521,14 +1507,14 @@ class ComdirectClient:
         self._reauth_tasks.add(task)
         task.add_done_callback(self._reauth_tasks.discard)
 
-    def _current_callback_task(self) -> "asyncio.Future[None] | None":
-        """The reauth callback task of this client we are running in, if any
-        (``close()``/``logout()`` awaited directly by the callback)."""
-        try:
-            task = asyncio.current_task()
-        except RuntimeError:  # pragma: no cover - no running loop
-            return None
-        return task if task in self._reauth_tasks else None
+    def _reject_inside_reauth_callback(self, method: str) -> None:
+        """``close()``/``logout()`` wait for the reauth callbacks, so awaiting
+        them inside one would wait for itself."""
+        if asyncio.current_task() in self._reauth_tasks:
+            raise RuntimeError(
+                f"{method}() cannot be awaited inside the reauth callback; "
+                f"use asyncio.create_task(client.{method}()) instead"
+            )
 
     def _reauth_epoch(self) -> int | None:
         """Logout epoch of our reauth callback running in this task, if any."""

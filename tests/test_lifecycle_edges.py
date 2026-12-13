@@ -237,25 +237,6 @@ async def test_reauth_callback_ignoring_cancellation_cannot_log_in_after_logout(
     assert password_grants(fake) == 1
 
 
-async def test_callback_may_log_out_and_log_in_again(fake: FakeComdirect, make_client) -> None:
-    client = make_client()
-    done: list[bool] = []
-
-    async def reauth(reason: str) -> None:
-        await client.logout()
-        await client.authenticate()
-        done.append(True)
-
-    client.register_reauth_callback(reauth)
-    await login(client)
-    await client._stop_refresh_task()
-    fake.refresh_tokens.clear()
-    assert await client.refresh_token() is False
-    await settle_callbacks(client)
-    assert done == [True]
-    assert client.is_authenticated()
-
-
 async def test_login_started_right_after_logout_began_is_not_cancelled(
     fake: FakeComdirect, make_client
 ) -> None:
