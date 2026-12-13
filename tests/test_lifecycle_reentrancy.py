@@ -8,7 +8,7 @@ import pytest
 from conftest import FakeComdirect, login, settle_callbacks
 from test_lifecycle import expire_now, refreshes
 
-from comdirect_client import ClientClosedError
+from comdirect_client import AuthenticationError, ClientClosedError
 
 
 def password_grants(fake: FakeComdirect) -> int:
@@ -47,10 +47,44 @@ async def test_login_requested_during_logout_does_not_join_the_cancelled_login(
     results = await asyncio.wait_for(
         asyncio.gather(first, logout, second, return_exceptions=True), 3
     )
-    assert isinstance(results[0], asyncio.CancelledError)
+    assert isinstance(results[0], AuthenticationError)
+    assert "aborted by logout()" in str(results[0])
     assert results[1:] == [False, None]
     assert client.is_authenticated()
     assert password_grants(fake) == 2
+
+
+async def test_close_aborting_the_login_raises_client_closed_in_all_waiters(
+    fake: FakeComdirect, make_client
+) -> None:
+    client = make_client()
+    fake.push("password", hanging_password_grant)
+    waiters = [asyncio.ensure_future(client.authenticate()) for _ in range(2)]
+    await asyncio.sleep(0.01)  # the shared login hangs in the password grant
+    await asyncio.wait_for(client.close(), 2)
+    results = await asyncio.gather(*waiters, return_exceptions=True)
+    assert all(isinstance(r, ClientClosedError) for r in results), results
+
+
+async def test_cancelled_caller_still_gets_cancelled_error_when_logout_aborts_the_login(
+    fake: FakeComdirect, make_client
+) -> None:
+    """A real cancellation of the caller wins, also if logout() cancels the
+    shared login in the same moment."""
+    client = make_client()
+    fake.push("password", hanging_password_grant)
+    cancelled = asyncio.ensure_future(client.authenticate())
+    other = asyncio.ensure_future(client.authenticate())
+    await asyncio.sleep(0.01)
+    cancelled.cancel()
+    logout = asyncio.ensure_future(client.logout())
+    results = await asyncio.wait_for(
+        asyncio.gather(cancelled, other, logout, return_exceptions=True), 3
+    )
+    assert isinstance(results[0], asyncio.CancelledError)
+    assert isinstance(results[1], AuthenticationError)
+    assert results[2] is False
+    assert not client.is_authenticated()
 
 
 # ---------------------------------------------------------------------------

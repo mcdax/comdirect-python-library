@@ -515,8 +515,10 @@ class ComdirectClient:
         """Run the full 5-step login (push-TAN required).
 
         Concurrent calls share one login and one TAN. Cancelling a waiting
-        caller does not abort the login; :meth:`close` and :meth:`logout` do.
-        A failed login leaves existing tokens untouched and is never retried
+        caller does not abort the login (that caller gets ``CancelledError``);
+        :meth:`close` and :meth:`logout` do — the waiting callers then get
+        :class:`ClientClosedError` or :class:`AuthenticationError`. A failed
+        login leaves existing tokens untouched and is never retried
         automatically. A login requested during :meth:`logout` starts after
         it.
 
@@ -537,7 +539,16 @@ class ComdirectClient:
             self._auth_task = task
         else:
             logger.info("Authentication already in progress; waiting for it")
-        await asyncio.shield(task)
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if not task.cancelled() or current is None or current.cancelling():
+                raise  # this caller was cancelled: a real cancellation
+            # Only the shared login was cancelled — by close() or logout().
+            if self._closed:
+                raise ClientClosedError("Client closed during login") from None
+            raise AuthenticationError("Login aborted by logout()") from None
 
     async def _run_authentication(self) -> None:
         async with self._lifecycle_lock():  # start only after a running logout

@@ -12,6 +12,7 @@ from conftest import ACCOUNT_ID, FakeComdirect, balance, json_response, login, t
 from comdirect_client import (
     AccountNotFoundError,
     BusinessMessage,
+    ClientClosedError,
     ComdirectAPIError,
     NetworkTimeoutError,
     NotFoundError,
@@ -621,7 +622,7 @@ async def test_close_cancels_running_login(fake: FakeComdirect, make_client) -> 
     login_task = asyncio.ensure_future(client.authenticate())
     await asyncio.sleep(0.05)
     await client.close()
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(ClientClosedError, match="closed during login"):
         await login_task
 
 

@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 from conftest import FakeComdirect, login
 
-from comdirect_client import http_api
+from comdirect_client import AuthenticationError, http_api
 from comdirect_client._compat import wait_with_timeout
 
 PACKAGE = Path(__file__).resolve().parent.parent / "comdirect_client"
@@ -275,7 +275,8 @@ async def test_logout_while_the_tan_poll_completes_does_not_deadlock(
     assert logouts, "the TAN poll was not reached"
     await finish_within(2, login_task, logouts[0])
 
-    assert login_task.cancelled()
+    with pytest.raises(AuthenticationError, match="aborted by logout"):
+        login_task.result()
     assert logouts[0].result() is False
     assert not client.is_authenticated()
     assert fake.count("POST", "/oauth/token", grant="cd_secondary") == 0

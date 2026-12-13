@@ -178,6 +178,10 @@ First release after 0.1.0. Compared with the published 0.1.0 wheel:
   anyway, `AuthenticationError` says to set push-TAN as the preferred method
   in the comdirect app; nothing is polled and no `"requested"` status is
   reported.
+- A caller of `authenticate()` whose shared login is aborted by `logout()` /
+  `close()` gets `AuthenticationError("Login aborted by logout()")` /
+  `ClientClosedError` instead of a bare `CancelledError` (which now only
+  means the caller itself was cancelled).
 - Token file writes use a unique `mkstemp` temp file (`0600`), `fsync` and
   `os.replace` — no predictable `.tmp` name that could be pre-created as a
   symlink. Reads cannot block on a FIFO.
