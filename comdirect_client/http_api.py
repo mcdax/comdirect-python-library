@@ -597,12 +597,23 @@ async def oauth_refresh(
 ) -> TokenResponse:
     """Step 6: refresh the access + refresh tokens.
 
-    Raises :class:`TokenExpiredError` when the server rejects the refresh
-    token (``400``/``401``, e.g. ``invalid_grant``) — a permanent failure that
-    requires a new login. Transient failures surface as
-    :class:`TransportError` / :class:`NetworkTimeoutError`,
-    :class:`RateLimitError` or :class:`ServerError`; malformed ``200``
-    responses as :class:`ResponseFormatError`.
+    Neither the PDF nor the Swagger documents the refresh error answers, so
+    the mapping follows RFC 6749 §5.2 / RFC 6750 §3.1:
+
+    * ``400``/``401`` with ``invalid_grant``, and ``401`` with
+      ``invalid_token`` or without an error code → :class:`TokenExpiredError`
+      (the refresh token is dead; the client drops it).
+    * ``400``/``401`` with any other error (``invalid_client``,
+      ``unauthorized_client``, ``invalid_request``, ...) or ``400`` without
+      code → :class:`AuthenticationError`: the request or the client
+      credentials were refused, which says nothing about the refresh token.
+    * ``429`` → :class:`RateLimitError`, ``5xx`` → :class:`ServerError`,
+      other ``4xx`` (incl. ``408``) → :class:`ValidationError`, malformed
+      ``200`` → :class:`ResponseFormatError`, transport failures →
+      :class:`TransportError` / :class:`NetworkTimeoutError`.
+
+    BusinessMessages are attached in every case. Which of these mean the
+    request may have been processed is decided by the client.
     """
     what = "Token refresh"
     response = await send(
@@ -618,14 +629,21 @@ async def oauth_refresh(
             "refresh_token": refresh_token,
         },
     )
-    if response.status_code in (400, 401):
-        code = _oauth_error_code(response)
-        raise TokenExpiredError(
-            f"Refresh token rejected (HTTP {response.status_code}"
-            + (f", {code})" if code else ")"),
-            status_code=response.status_code,
+    status = response.status_code
+    if status in (400, 401):
+        code = oauth_error_code(response)
+        messages = parse_business_messages(response)
+        detail = f"HTTP {status}, {code}" if code else f"HTTP {status}"
+        if code == "invalid_grant" or (status == 401 and code in (None, "invalid_token")):
+            raise TokenExpiredError(
+                f"Refresh token rejected ({detail})", status_code=status, messages=messages
+            )
+        raise AuthenticationError(
+            f"Token refresh request refused ({detail}); the refresh token is kept",
+            status_code=status,
+            messages=messages,
         )
-    raise_for_status(response, expected=_OK, what=what, client_error=TokenExpiredError)
+    raise_for_status(response, expected=_OK, what=what)
     return parse_token_response(
         response, what=what, require_refresh_token=True, error=ResponseFormatError
     )

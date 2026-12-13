@@ -96,6 +96,8 @@ class FakeComdirect:
         self.overrides: dict[str, list[Any]] = {}
         # Optional async hook awaited before answering a refresh.
         self.refresh_gate: Optional[asyncio.Event] = None
+        # Real suspension point in the refresh handler (network latency).
+        self.refresh_delay = 0.0
 
     # -- helpers -----------------------------------------------------------
 
@@ -211,6 +213,8 @@ class FakeComdirect:
         if grant == "refresh_token":
             if self.refresh_gate is not None:
                 await self.refresh_gate.wait()
+            if self.refresh_delay:
+                await asyncio.sleep(self.refresh_delay)
             override = await self._take_override("refresh", request)
             if override is not None:
                 return override
@@ -440,6 +444,16 @@ async def make_client(fake: FakeComdirect) -> AsyncIterator[Callable[..., Comdir
 async def login(client: ComdirectClient) -> None:
     await client.authenticate()
     assert client.is_authenticated()
+
+
+async def settle_callbacks(client) -> None:
+    """Wait until scheduled reauth callbacks have finished."""
+    for _ in range(100):
+        if not client._reauth_tasks:
+            return
+        await asyncio.gather(*client._reauth_tasks, return_exceptions=True)
+        await asyncio.sleep(0)  # let the done callbacks run
+    raise AssertionError("reauth callbacks did not finish")
 
 
 @pytest.fixture

@@ -573,7 +573,8 @@ async def test_logout_revokes_and_clears(fake: FakeComdirect, make_client, tmp_p
     ("response", "expected"),
     [
         (json_response(500, {}), False),
-        (json_response(401, {}), True),
+        (json_response(401, {}), False),  # not a confirmation
+        (json_response(403, {}), False),
         (httpx.ConnectError("x"), False),
     ],
 )

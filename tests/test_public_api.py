@@ -11,10 +11,12 @@ from comdirect_client import ComdirectClient, TokenPersistence
 from comdirect_client.exceptions import (
     AccountNotFoundError,
     AuthenticationError,
+    ClientClosedError,
     ComdirectAPIError,
     NetworkTimeoutError,
     NotFoundError,
     RateLimitError,
+    RefreshOutcomeUnknownError,
     ResponseFormatError,
     ServerError,
     SessionActivationError,
@@ -296,10 +298,26 @@ def test_parse_retry_after_http_date_in_future() -> None:
         ValidationError,
         ServerError,
         TokenStorageError,
+        RefreshOutcomeUnknownError,
+        ClientClosedError,
     ],
 )
 def test_exception_hierarchy(exc: type) -> None:
     assert issubclass(exc, ComdirectAPIError)
+
+
+def test_every_exported_exception_is_documented_in_the_hierarchy() -> None:
+    from comdirect_client import exceptions
+
+    exported = {
+        name
+        for name in comdirect_client.__all__
+        if isinstance(getattr(comdirect_client, name), type)
+        and issubclass(getattr(comdirect_client, name), ComdirectAPIError)
+    }
+    assert {"RefreshOutcomeUnknownError", "ClientClosedError"} <= exported
+    for name in exported:
+        assert name in (exceptions.__doc__ or ""), name
 
 
 def test_specific_subclasses() -> None:
