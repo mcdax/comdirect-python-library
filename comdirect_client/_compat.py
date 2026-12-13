@@ -9,12 +9,13 @@ it — a deadlock. The package therefore never uses ``wait_for``.
 """
 
 import asyncio
-from typing import Any, Awaitable, Optional, TypeVar
+from collections.abc import Awaitable
+from typing import Any, TypeVar
 
 T = TypeVar("T")
 
 
-async def wait_with_timeout(aw: Awaitable[T], timeout: Optional[float]) -> T:
+async def wait_with_timeout(aw: Awaitable[T], timeout: float | None) -> T:
     """Await ``aw`` for at most ``timeout`` seconds (``None``: no limit).
 
     Like ``asyncio.wait_for``: on timeout the inner task is cancelled and

@@ -71,9 +71,9 @@ import math
 import re
 import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Awaitable, Callable, Optional, TypeVar, Union
+from typing import Any, TypeVar
 
 import httpx
 
@@ -116,8 +116,8 @@ logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
-ReauthCallback = Callable[[str], Union[None, Awaitable[None]]]
-QueryValue = Union[str, int, date, None]
+ReauthCallback = Callable[[str], None | Awaitable[None]]
+QueryValue = str | int | date | None
 
 # Reasons passed to the reauth callback.
 REASON_REFRESH_FAILED = "token_refresh_failed"
@@ -139,7 +139,7 @@ _MAX_REFRESH_BLOCK = 86400.0
 # Below this remaining lifetime the current access token is not used anymore.
 _ACCESS_TOKEN_SAFETY_MARGIN = timedelta(seconds=5)
 # Set inside reauth callback tasks: (client, logout epoch at scheduling time).
-_reauth_origin: "contextvars.ContextVar[Optional[tuple[ComdirectClient, int]]]" = (
+_reauth_origin: "contextvars.ContextVar[tuple[ComdirectClient, int] | None]" = (
     contextvars.ContextVar("comdirect_reauth_origin", default=None)
 )
 
@@ -166,7 +166,7 @@ def _query(pairs: Iterable[tuple[str, QueryValue]]) -> dict[str, str]:
     return params
 
 
-def _join_attrs(*parts: Optional[str]) -> Optional[str]:
+def _join_attrs(*parts: str | None) -> str | None:
     joined = ",".join(p for p in parts if p)
     return joined or None
 
@@ -244,16 +244,16 @@ class ComdirectClient:
         username: str,
         password: str,
         base_url: str = http_api.DEFAULT_BASE_URL,
-        reauth_callback: Optional[ReauthCallback] = None,
+        reauth_callback: ReauthCallback | None = None,
         token_refresh_threshold_seconds: int = 120,
         timeout_seconds: float = 30.0,
-        token_storage_path: Optional[str] = None,
+        token_storage_path: str | None = None,
         *,
-        tan_status_callback: Optional[TanStatusCallback] = None,
+        tan_status_callback: TanStatusCallback | None = None,
         tan_timeout_seconds: float = DEFAULT_POLL_TIMEOUT_SECONDS,
         tan_poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS,
         allow_insecure_http: bool = False,
-        http_client: Optional[httpx.AsyncClient] = None,
+        http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self.client_id = client_id
         self.client_secret = client_secret
@@ -294,34 +294,34 @@ class ComdirectClient:
         # Mutable session state.
         self._session_id: str = uuid.uuid4().hex  # PDF §1.2.2: max. 32 hex characters
         self._request_ids = http_api.RequestIdGenerator()
-        self._access_token: Optional[str] = None
-        self._refresh_token: Optional[str] = None
-        self._token_expiry: Optional[datetime] = None
-        self._token_lifetime: Optional[int] = None
+        self._access_token: str | None = None
+        self._refresh_token: str | None = None
+        self._token_expiry: datetime | None = None
+        self._token_lifetime: int | None = None
         # Every token change (login, refresh, drop, restore) starts a new
         # generation; refresh results are only applied to the generation
         # they were started for.
         self._token_generation = 0
-        self._refresh_inflight: Optional[tuple[int, asyncio.Future[None]]] = None
+        self._refresh_inflight: tuple[int, asyncio.Future[None]] | None = None
         # Generation whose last refresh had an unknown outcome (never resent
         # automatically) and the shared retry block (time.monotonic()).
-        self._unknown_generation: Optional[int] = None
+        self._unknown_generation: int | None = None
         self._refresh_failures = 0
         self._refresh_not_before = 0.0
-        self._refresh_block_error: Optional[ComdirectAPIError] = None
-        self._auth_task: Optional[asyncio.Task[None]] = None
-        self._refresh_task: Optional[asyncio.Task[None]] = None
+        self._refresh_block_error: ComdirectAPIError | None = None
+        self._auth_task: asyncio.Task[None] | None = None
+        self._refresh_task: asyncio.Task[None] | None = None
         self._reauth_tasks: set[asyncio.Future[None]] = set()
-        self._pending_reauth: Optional[str] = None  # runs once a loop is available
-        self._wakeup: Optional[asyncio.Event] = None
+        self._pending_reauth: str | None = None  # runs once a loop is available
+        self._wakeup: asyncio.Event | None = None
         # Lifecycle (see module docstring): the lock serializes logout with
         # starting/applying a login; every logout starts a new epoch.
         self._closed = False
-        self._close_task: Optional[asyncio.Future[None]] = None
-        self._close_spared: Optional[asyncio.Future[None]] = None  # callback that closed
+        self._close_task: asyncio.Future[None] | None = None
+        self._close_spared: asyncio.Future[None] | None = None  # callback that closed
         self._logout_active = False
         self._logout_epoch = 0
-        self._lifecycle: Optional[asyncio.Lock] = None
+        self._lifecycle: asyncio.Lock | None = None
 
         self._owns_http_client = http_client is None
         self._http_client = http_client or httpx.AsyncClient(timeout=self.timeout_seconds)
@@ -382,7 +382,7 @@ class ComdirectClient:
             return
         await asyncio.shield(self._close_task)
 
-    async def _shutdown(self, *, spare: "Optional[asyncio.Future[None]]") -> None:
+    async def _shutdown(self, *, spare: "asyncio.Future[None] | None") -> None:
         try:
             # A logout that already began finishes first (with its refresh and revoke).
             async with self._lifecycle_lock():
@@ -477,8 +477,8 @@ class ComdirectClient:
         await _cancel_and_wait(inflight)
 
     def _lifecycle_lock(self) -> asyncio.Lock:
-        # Created lazily inside the running loop (Python 3.9 binds locks to
-        # the loop at construction time).
+        # Created lazily so that a client constructed outside a running
+        # event loop never touches one.
         if self._lifecycle is None:
             self._lifecycle = asyncio.Lock()
         return self._lifecycle
@@ -495,7 +495,7 @@ class ComdirectClient:
         """
         return self._access_token is not None and self._token_expiry is not None
 
-    def get_token_expiry(self) -> Optional[datetime]:
+    def get_token_expiry(self) -> datetime | None:
         """Return the current access token's expiry as a UTC-aware datetime."""
         return self._token_expiry
 
@@ -701,7 +701,7 @@ class ComdirectClient:
 
     async def _call_refresh_with_retry(
         self, generation: int, refresh_token: str, for_logout: bool
-    ) -> Optional[http_api.TokenResponse]:
+    ) -> http_api.TokenResponse | None:
         """Send the refresh; repeat only failures that cannot have reached the
         server (connect errors, ``429``); ``None`` if newer tokens arrived
         meanwhile. Whatever may have been processed — also an abort by
@@ -869,7 +869,7 @@ class ComdirectClient:
         path: str,
         *,
         what: str,
-        params: Optional[dict[str, str]] = None,
+        params: dict[str, str] | None = None,
         not_found: type[ComdirectAPIError] = NotFoundError,
     ) -> Any:
         return await self._authorized(
@@ -888,7 +888,7 @@ class ComdirectClient:
         path: str,
         *,
         what: str,
-        params: Optional[dict[str, str]] = None,
+        params: dict[str, str] | None = None,
         not_found: type[ComdirectAPIError] = NotFoundError,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         data = await self._get_json(path, what=what, params=params, not_found=not_found)
@@ -901,7 +901,7 @@ class ComdirectClient:
     async def get_account_balances(
         self,
         with_attributes: bool = True,
-        without_attributes: Optional[str] = None,
+        without_attributes: str | None = None,
     ) -> list[AccountBalance]:
         """Return all account balances for the logged-in customer.
 
@@ -926,15 +926,15 @@ class ComdirectClient:
     async def get_transactions(
         self,
         account_id: str,
-        transaction_state: Optional[str] = None,
-        transaction_direction: Optional[str] = None,
-        paging_first: Optional[int] = None,
+        transaction_state: str | None = None,
+        transaction_direction: str | None = None,
+        paging_first: int | None = None,
         with_attributes: bool = True,
-        without_attributes: Optional[str] = None,
+        without_attributes: str | None = None,
         *,
-        min_booking_date: Optional[Union[str, date]] = None,
-        max_booking_date: Optional[Union[str, date]] = None,
-        paging_count: Optional[int] = MAX_PAGE_SIZE,
+        min_booking_date: str | date | None = None,
+        max_booking_date: str | date | None = None,
+        paging_count: int | None = MAX_PAGE_SIZE,
     ) -> list[Transaction]:
         """Fetch one page of transactions for an account.
 
@@ -966,14 +966,14 @@ class ComdirectClient:
         self,
         account_id: str,
         *,
-        transaction_state: Optional[str],
-        transaction_direction: Optional[str],
-        paging_first: Optional[int],
+        transaction_state: str | None,
+        transaction_direction: str | None,
+        paging_first: int | None,
         with_attributes: bool,
-        without_attributes: Optional[str],
-        min_booking_date: Optional[Union[str, date]],
-        max_booking_date: Optional[Union[str, date]],
-        paging_count: Optional[int],
+        without_attributes: str | None,
+        min_booking_date: str | date | None,
+        max_booking_date: str | date | None,
+        paging_count: int | None,
     ) -> tuple[list[Transaction], dict[str, Any], list[dict[str, Any]]]:
         if paging_count is not None:
             _require_number("paging_count", paging_count, minimum=1, maximum=MAX_PAGE_SIZE)
@@ -1006,8 +1006,8 @@ class ComdirectClient:
     async def fetch_all_booked_transactions(
         self,
         account_id: str,
-        min_booking_date: Union[str, date] = "2000-01-01",
-        transaction_direction: Optional[str] = None,
+        min_booking_date: str | date = "2000-01-01",
+        transaction_direction: str | None = None,
     ) -> list[Transaction]:
         """Walk every booked transaction on an account, bypassing the 500 cap.
 
@@ -1050,7 +1050,7 @@ class ComdirectClient:
                 return all_transactions
             page_keys: set[tuple[str, str]] = set()
             new = 0
-            for tx, row in zip(page, raw_rows):
+            for tx, row in zip(page, raw_rows, strict=True):
                 key = _row_key(row)
                 if key in seen or (key[0] == "ref" and key in page_keys):
                     continue
@@ -1085,7 +1085,7 @@ class ComdirectClient:
         self,
         depot_id: str,
         with_instrument: bool = True,
-        without_attributes: Optional[str] = None,
+        without_attributes: str | None = None,
     ) -> list[DepotPosition]:
         """Return the holdings inside a specific depot.
 
@@ -1122,16 +1122,16 @@ class ComdirectClient:
     async def get_depot_transactions(
         self,
         depot_id: str,
-        wkn: Optional[str] = None,
-        isin: Optional[str] = None,
-        instrument_id: Optional[str] = None,
-        booking_status: Optional[str] = None,  # BOOKED / NOTBOOKED / BOTH
-        transaction_direction: Optional[str] = None,  # IN / OUT
-        transaction_type: Optional[str] = None,  # BUY / SELL / TRANSFER_IN / TRANSFER_OUT
-        min_booking_date: Optional[Union[str, date]] = None,
-        max_booking_date: Optional[Union[str, date]] = None,
-        min_transaction_value: Optional[str] = None,
-        max_transaction_value: Optional[str] = None,
+        wkn: str | None = None,
+        isin: str | None = None,
+        instrument_id: str | None = None,
+        booking_status: str | None = None,  # BOOKED / NOTBOOKED / BOTH
+        transaction_direction: str | None = None,  # IN / OUT
+        transaction_type: str | None = None,  # BUY / SELL / TRANSFER_IN / TRANSFER_OUT
+        min_booking_date: str | date | None = None,
+        max_booking_date: str | date | None = None,
+        min_transaction_value: str | None = None,
+        max_transaction_value: str | None = None,
     ) -> list[DepotTransaction]:
         """Return buy/sell/transfer history for a depot.
 
@@ -1166,15 +1166,15 @@ class ComdirectClient:
     async def get_depot_orders(
         self,
         depot_id: str,
-        order_status: Optional[str] = None,
-        venue_id: Optional[str] = None,
-        order_type: Optional[str] = None,
-        side: Optional[str] = None,
-        isin: Optional[str] = None,
-        wkn: Optional[str] = None,
-        instrument_id: Optional[str] = None,
-        min_creation_timestamp: Optional[str] = None,
-        max_creation_timestamp: Optional[str] = None,
+        order_status: str | None = None,
+        venue_id: str | None = None,
+        order_type: str | None = None,
+        side: str | None = None,
+        isin: str | None = None,
+        wkn: str | None = None,
+        instrument_id: str | None = None,
+        min_creation_timestamp: str | None = None,
+        max_creation_timestamp: str | None = None,
     ) -> list[Order]:
         """Return the order book for a depot.
 
@@ -1211,7 +1211,7 @@ class ComdirectClient:
     async def get_instrument(
         self,
         instrument_id: str,
-        with_attributes: Optional[str] = None,
+        with_attributes: str | None = None,
     ) -> Instrument:
         """Look up an instrument by WKN, ISIN, mnemonic or UUID.
 
@@ -1234,10 +1234,10 @@ class ComdirectClient:
 
     async def get_documents(
         self,
-        min_document_date: Optional[Union[str, date]] = None,
-        max_document_date: Optional[Union[str, date]] = None,
-        paging_count: Optional[int] = None,
-        paging_first: Optional[int] = None,
+        min_document_date: str | date | None = None,
+        max_document_date: str | date | None = None,
+        paging_count: int | None = None,
+        paging_first: int | None = None,
     ) -> list[Document]:
         """List documents in the customer's PostBox.
 
@@ -1286,10 +1286,10 @@ class ComdirectClient:
 
     async def get_all_balances(
         self,
-        product_type: Optional[str] = None,
-        client_connection_type: Optional[str] = None,
-        target_client_id: Optional[str] = None,
-        without_attributes: Optional[str] = None,
+        product_type: str | None = None,
+        client_connection_type: str | None = None,
+        target_client_id: str | None = None,
+        without_attributes: str | None = None,
     ) -> list[ProductBalance]:
         """Consolidated balance view across accounts, depots, cards, loans,
         and fixed-term savings.
@@ -1445,7 +1445,7 @@ class ComdirectClient:
         task, self._refresh_task = self._refresh_task, None
         await _cancel_and_wait(task)
 
-    def _loop_delay(self) -> Optional[float]:
+    def _loop_delay(self) -> float | None:
         """Seconds until the loop should refresh; ``None`` = wait for a change."""
         if self._refresh_token is None or self._token_expiry is None:
             return None  # nothing to refresh until a login
@@ -1505,7 +1505,7 @@ class ComdirectClient:
         self._reauth_tasks.add(task)
         task.add_done_callback(self._reauth_tasks.discard)
 
-    def _current_callback_task(self) -> "Optional[asyncio.Future[None]]":
+    def _current_callback_task(self) -> "asyncio.Future[None] | None":
         """The reauth callback task of this client we are running in, if any
         (``close()``/``logout()`` awaited directly by the callback)."""
         try:
@@ -1514,7 +1514,7 @@ class ComdirectClient:
             return None
         return task if task in self._reauth_tasks else None
 
-    def _reauth_epoch(self) -> Optional[int]:
+    def _reauth_epoch(self) -> int | None:
         """Logout epoch of our reauth callback running in this task, if any."""
         origin = _reauth_origin.get()
         return origin[1] if origin is not None and origin[0] is self else None
@@ -1534,7 +1534,7 @@ async def _invoke_reauth_callback(
 
 
 def _outcome_unknown(
-    cause: str, error: Optional[ComdirectAPIError] = None
+    cause: str, error: ComdirectAPIError | None = None
 ) -> RefreshOutcomeUnknownError:
     return RefreshOutcomeUnknownError(
         f"Token refresh outcome unknown ({cause}); the refresh token may have been rotated "
@@ -1544,7 +1544,7 @@ def _outcome_unknown(
     )
 
 
-async def _cancel_and_wait(*tasks: "Optional[asyncio.Future[Any]]") -> None:
+async def _cancel_and_wait(*tasks: "asyncio.Future[Any] | None") -> None:
     """Cancel ``tasks`` (except the current one) and wait until they are
     done, without raising their results (or CancelledError) into the caller."""
     current = asyncio.current_task()

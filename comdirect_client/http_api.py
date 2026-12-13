@@ -22,7 +22,7 @@ import threading
 import urllib.parse
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Optional, Union
+from typing import Any
 
 import httpx
 
@@ -162,7 +162,7 @@ class RequestIdGenerator:
     _LOW = 100_000_000
     _SPAN = 900_000_000
 
-    def __init__(self, start: Optional[int] = None) -> None:
+    def __init__(self, start: int | None = None) -> None:
         self._offset = secrets.randbelow(self._SPAN) if start is None else start % self._SPAN
         self._lock = threading.Lock()
 
@@ -204,7 +204,7 @@ class ApiContext:
 # Sending and response checking
 # ---------------------------------------------------------------------------
 
-TimeoutArg = Union[float, None]
+TimeoutArg = float | None
 
 
 async def send(
@@ -214,9 +214,9 @@ async def send(
     *,
     what: str,
     headers: dict[str, str],
-    params: Optional[dict[str, str]] = None,
-    data: Optional[dict[str, str]] = None,
-    json_body: Optional[Any] = None,
+    params: dict[str, str] | None = None,
+    data: dict[str, str] | None = None,
+    json_body: Any | None = None,
     timeout: TimeoutArg = None,
 ) -> httpx.Response:
     """Send one request and map transport failures to library exceptions.
@@ -287,7 +287,7 @@ def parse_business_messages(response: httpx.Response) -> list[BusinessMessage]:
     return result
 
 
-def parse_retry_after(value: Optional[str], *, now: Optional[datetime] = None) -> Optional[float]:
+def parse_retry_after(value: str | None, *, now: datetime | None = None) -> float | None:
     """Parse a ``Retry-After`` header (delta seconds or HTTP date)."""
     if not value:
         return None
@@ -439,9 +439,9 @@ class TokenResponse:
     """Validated subset of an OAuth2 token response."""
 
     access_token: str = field(repr=False)
-    refresh_token: Optional[str] = field(repr=False)
+    refresh_token: str | None = field(repr=False)
     expires_in: int
-    scope: Optional[str] = None
+    scope: str | None = None
 
 
 def parse_token_response(
@@ -489,7 +489,7 @@ def parse_token_response(
     )
 
 
-def oauth_error_code(response: httpx.Response) -> Optional[str]:
+def oauth_error_code(response: httpx.Response) -> str | None:
     """The RFC 6749 ``error`` code of an OAuth error body, or ``None``.
 
     Unknown codes are returned as ``"other"`` so foreign text never ends up
@@ -828,7 +828,7 @@ async def get_json(
     *,
     access_token: str,
     what: str,
-    params: Optional[dict[str, str]] = None,
+    params: dict[str, str] | None = None,
     not_found: type[ComdirectAPIError] = NotFoundError,
 ) -> Any:
     """Authenticated ``GET`` that must answer ``200`` with a JSON body."""

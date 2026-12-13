@@ -10,6 +10,8 @@ First release after 0.1.0. Compared with the published 0.1.0 wheel:
 
 ### Migrating from 0.1.0
 
+- **Python**: 3.10 or newer is required; 0.1.0 supported 3.9 (end of life
+  since October 2025).
 - **Token file**: files written by 0.1.x are ignored → the first start needs
   **one new push-TAN**, then the file is rewritten in the new format.
 - **Datetimes**: `get_token_expiry()` returned a *naive local* time in 0.1.0
@@ -175,7 +177,7 @@ First release after 0.1.0. Compared with the published 0.1.0 wheel:
   `ENOSPC`, `EROFS`, ...) fails the save, so a refresh whose write-ahead mark
   may not be durable is not sent. Only "not supported" (`EINVAL`, `ENOTSUP`,
   Windows) is skipped.
-- `logout()`/`close()` no longer hang on Python 3.9–3.11 when the cancelled
+- `logout()`/`close()` no longer hang on Python 3.10–3.11 when the cancelled
   background loop was woken, or a TAN poll answered, in the same moment:
   `asyncio.wait_for` there loses the cancellation (fixed in 3.12); the
   library uses a cancellation-safe timeout instead.
@@ -210,8 +212,8 @@ First release after 0.1.0. Compared with the published 0.1.0 wheel:
 ### Changed
 
 - Packaging uses PEP 621 metadata (Poetry 2.5.3 lock), supports Python
-  3.9–3.14 and `httpx` 0.27–0.28; the unused `pydantic` dependency is gone.
-- CI: SHA-pinned actions, Python 3.9–3.14 matrix, coverage gate (85 %),
+  3.10–3.14 and `httpx` 0.27–0.28; the unused `pydantic` dependency is gone.
+- CI: SHA-pinned actions, Python 3.10–3.14 matrix, coverage gate (85 %),
   wheel install smoke test; Dependabot for pip/Poetry and GitHub Actions.
 
 ## [0.1.0] — 2025-11-12

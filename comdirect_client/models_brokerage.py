@@ -15,18 +15,18 @@ never lost.
 
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from typing import Any, Optional
+from typing import Any
 
 from comdirect_client._redact import HIDE, MASK, redacted_repr
 from comdirect_client.models import AmountValue, EnumText, parse_api_date, parse_api_timestamp
 
 
-def _amount(data: dict[str, Any], key: str) -> Optional[AmountValue]:
+def _amount(data: dict[str, Any], key: str) -> AmountValue | None:
     value = data.get(key)
     return AmountValue.from_dict(value) if isinstance(value, dict) and value else None
 
 
-def _obj(data: dict[str, Any], key: str) -> Optional[dict[str, Any]]:
+def _obj(data: dict[str, Any], key: str) -> dict[str, Any] | None:
     value = data.get(key)
     return dict(value) if isinstance(value, dict) else None
 
@@ -50,15 +50,15 @@ class Instrument:
     """
 
     instrumentId: str
-    wkn: Optional[str] = None
-    isin: Optional[str] = None
-    mnemonic: Optional[str] = None
-    name: Optional[str] = None
-    shortName: Optional[str] = None
-    staticData: Optional[dict[str, Any]] = None
-    orderDimensions: Optional[dict[str, Any]] = None
-    fundsDistribution: Optional[dict[str, Any]] = None
-    derivativeData: Optional[dict[str, Any]] = None
+    wkn: str | None = None
+    isin: str | None = None
+    mnemonic: str | None = None
+    name: str | None = None
+    shortName: str | None = None
+    staticData: dict[str, Any] | None = None
+    orderDimensions: dict[str, Any] | None = None
+    fundsDistribution: dict[str, Any] | None = None
+    derivativeData: dict[str, Any] | None = None
     raw: dict[str, Any] = _raw()
 
     @classmethod
@@ -83,9 +83,9 @@ class Price:
     """Quoted price for an instrument at a point in time."""
 
     price: AmountValue
-    priceDateTime: Optional[datetime] = None
-    quantity: Optional[AmountValue] = None
-    type: Optional[str] = None
+    priceDateTime: datetime | None = None
+    quantity: AmountValue | None = None
+    type: str | None = None
     raw: dict[str, Any] = _raw()
 
     @classmethod
@@ -111,7 +111,7 @@ class Depot:
     depotId: str = field(metadata=MASK)
     depotDisplayId: str = field(metadata=MASK)
     clientId: str = field(metadata=MASK)
-    defaultSettlementAccountId: Optional[str] = field(default=None, metadata=MASK)
+    defaultSettlementAccountId: str | None = field(default=None, metadata=MASK)
     settlementAccountIds: list[str] = field(default_factory=list, metadata=HIDE)
     raw: dict[str, Any] = _raw()
 
@@ -135,22 +135,22 @@ class DepotPosition:
 
     depotId: str = field(metadata=MASK)
     positionId: str = field(metadata=MASK)
-    wkn: Optional[str] = None
-    custodyType: Optional[str] = None
-    quantity: Optional[AmountValue] = None
-    availableQuantity: Optional[AmountValue] = None
-    currentPrice: Optional[Price] = None
-    purchasePrice: Optional[AmountValue] = None
-    currentValue: Optional[AmountValue] = None
-    purchaseValue: Optional[AmountValue] = None
-    profitLossPurchaseAbs: Optional[AmountValue] = None
-    profitLossPurchaseRel: Optional[str] = None
-    profitLossPrevDayAbs: Optional[AmountValue] = None
-    profitLossPrevDayRel: Optional[str] = None
-    instrument: Optional[Instrument] = None
-    version: Optional[str] = None
-    prevDayPrice: Optional[Price] = None
-    prevDayValue: Optional[AmountValue] = None
+    wkn: str | None = None
+    custodyType: str | None = None
+    quantity: AmountValue | None = None
+    availableQuantity: AmountValue | None = None
+    currentPrice: Price | None = None
+    purchasePrice: AmountValue | None = None
+    currentValue: AmountValue | None = None
+    purchaseValue: AmountValue | None = None
+    profitLossPurchaseAbs: AmountValue | None = None
+    profitLossPurchaseRel: str | None = None
+    profitLossPrevDayAbs: AmountValue | None = None
+    profitLossPrevDayRel: str | None = None
+    instrument: Instrument | None = None
+    version: str | None = None
+    prevDayPrice: Price | None = None
+    prevDayValue: AmountValue | None = None
     raw: dict[str, Any] = _raw()
 
     __repr__ = redacted_repr
@@ -191,18 +191,18 @@ class DepotTransaction:
     """A buy / sell / transfer in a depot."""
 
     transactionId: str = field(metadata=MASK)
-    bookingStatus: Optional[str] = None
-    bookingDate: Optional[date] = None
-    settlementDate: Optional[datetime] = None
-    businessDate: Optional[date] = None
-    quantity: Optional[AmountValue] = None
-    instrumentId: Optional[str] = None
-    instrument: Optional[Instrument] = None
-    executionPrice: Optional[AmountValue] = None
-    transactionValue: Optional[AmountValue] = None
-    transactionDirection: Optional[str] = None  # IN / OUT
-    transactionType: Optional[str] = None  # BUY / SELL / TRANSFER_IN / TRANSFER_OUT
-    fxRate: Optional[dict[str, Any]] = None
+    bookingStatus: str | None = None
+    bookingDate: date | None = None
+    settlementDate: datetime | None = None
+    businessDate: date | None = None
+    quantity: AmountValue | None = None
+    instrumentId: str | None = None
+    instrument: Instrument | None = None
+    executionPrice: AmountValue | None = None
+    transactionValue: AmountValue | None = None
+    transactionDirection: str | None = None  # IN / OUT
+    transactionType: str | None = None  # BUY / SELL / TRANSFER_IN / TRANSFER_OUT
+    fxRate: dict[str, Any] | None = None
     raw: dict[str, Any] = _raw()
 
     __repr__ = redacted_repr
@@ -239,10 +239,10 @@ class Execution:
     """A single execution (fill) within an order."""
 
     executionId: str = field(metadata=MASK)
-    executionNumber: Optional[int] = None
-    executedQuantity: Optional[AmountValue] = None
-    executionPrice: Optional[AmountValue] = None
-    executionTimestamp: Optional[datetime] = None
+    executionNumber: int | None = None
+    executedQuantity: AmountValue | None = None
+    executionPrice: AmountValue | None = None
+    executionTimestamp: datetime | None = None
     raw: dict[str, Any] = _raw()
 
     __repr__ = redacted_repr
@@ -265,35 +265,35 @@ class Order:
     (legs of combination orders such as ``ONE_CANCELS_OTHER``)."""
 
     orderId: str = field(metadata=MASK)
-    depotId: Optional[str] = field(default=None, metadata=MASK)
-    settlementAccountId: Optional[str] = field(default=None, metadata=MASK)
-    creationTimestamp: Optional[datetime] = None
-    orderType: Optional[str] = None
-    orderStatus: Optional[str] = None
-    side: Optional[str] = None  # BUY / SELL
-    instrumentId: Optional[str] = None
-    venueId: Optional[str] = None
-    quantity: Optional[AmountValue] = None
-    openQuantity: Optional[AmountValue] = None
-    cancelledQuantity: Optional[AmountValue] = None
-    executedQuantity: Optional[AmountValue] = None
-    limit: Optional[AmountValue] = None
-    triggerLimit: Optional[AmountValue] = None
-    validityType: Optional[str] = None
-    validity: Optional[date] = None
-    expectedValue: Optional[AmountValue] = None
+    depotId: str | None = field(default=None, metadata=MASK)
+    settlementAccountId: str | None = field(default=None, metadata=MASK)
+    creationTimestamp: datetime | None = None
+    orderType: str | None = None
+    orderStatus: str | None = None
+    side: str | None = None  # BUY / SELL
+    instrumentId: str | None = None
+    venueId: str | None = None
+    quantity: AmountValue | None = None
+    openQuantity: AmountValue | None = None
+    cancelledQuantity: AmountValue | None = None
+    executedQuantity: AmountValue | None = None
+    limit: AmountValue | None = None
+    triggerLimit: AmountValue | None = None
+    validityType: str | None = None
+    validity: date | None = None
+    expectedValue: AmountValue | None = None
     executions: list[Execution] = field(default_factory=list)
-    quoteTicketId: Optional[str] = field(default=None, metadata=MASK)
-    version: Optional[str] = None
-    legNumber: Optional[int] = None
-    bestEx: Optional[bool] = None
-    quoteId: Optional[str] = field(default=None, metadata=MASK)
-    limitExtension: Optional[str] = None
-    tradingRestriction: Optional[str] = None
-    trailingLimitDistAbs: Optional[AmountValue] = None
-    trailingLimitDistRel: Optional[str] = None
+    quoteTicketId: str | None = field(default=None, metadata=MASK)
+    version: str | None = None
+    legNumber: int | None = None
+    bestEx: bool | None = None
+    quoteId: str | None = field(default=None, metadata=MASK)
+    limitExtension: str | None = None
+    tradingRestriction: str | None = None
+    trailingLimitDistAbs: AmountValue | None = None
+    trailingLimitDistRel: str | None = None
     subOrders: list["Order"] = field(default_factory=list)
-    instrument: Optional[Instrument] = None
+    instrument: Instrument | None = None
     raw: dict[str, Any] = _raw()
 
     __repr__ = redacted_repr

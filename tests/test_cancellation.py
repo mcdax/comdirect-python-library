@@ -218,7 +218,7 @@ def test_package_does_not_use_asyncio_wait_for() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Client scenarios that deadlocked on Python 3.9-3.11
+# Client scenarios that deadlocked on Python 3.10-3.11
 # ---------------------------------------------------------------------------
 
 

@@ -26,7 +26,7 @@ import logging
 import os
 import sys
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 from comdirect_client import ComdirectAPIError, ComdirectClient, Transaction
 
@@ -71,7 +71,7 @@ def on_reauth(reason: str) -> None:
     logger.warning("Re-authentication required (%s) — run the example again", reason)
 
 
-async def main(export_path: Optional[Path]) -> int:
+async def main(export_path: Path | None) -> int:
     missing = [name for name in REQUIRED_ENV if not os.environ.get(name)]
     if missing:
         logger.error("Missing environment variables: %s", ", ".join(missing))

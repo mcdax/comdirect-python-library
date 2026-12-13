@@ -9,8 +9,8 @@ identifiers are synthetic.
 import asyncio
 import json
 import urllib.parse
-from collections.abc import AsyncIterator, Awaitable
-from typing import Any, Callable, Optional, Union
+from collections.abc import AsyncIterator, Awaitable, Callable
+from typing import Any
 
 import httpx
 import pytest
@@ -28,12 +28,10 @@ CHALLENGE_ID = "987654321"
 AUTH_ID = "A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1"
 ACCOUNT_ID = "0F0F0F0F0F0F4F0FAF0F0F0F0F0F0F01"
 
-Handler = Callable[[httpx.Request], Union[httpx.Response, Awaitable[httpx.Response]]]
+Handler = Callable[[httpx.Request], httpx.Response | Awaitable[httpx.Response]]
 
 
-def json_response(
-    status: int, body: Any, headers: Optional[dict[str, str]] = None
-) -> httpx.Response:
+def json_response(status: int, body: Any, headers: dict[str, str] | None = None) -> httpx.Response:
     return httpx.Response(status, json=body, headers=headers)
 
 
@@ -91,11 +89,11 @@ class FakeComdirect:
         self.ignore_paging_first = False
         self.omit_paging = False
         # Fail loudly instead of looping forever when a test exceeds this.
-        self.request_budget: Optional[int] = None
+        self.request_budget: int | None = None
         # Queues of responses/callables that take precedence for a route key.
         self.overrides: dict[str, list[Any]] = {}
         # Optional async hook awaited before answering a refresh.
-        self.refresh_gate: Optional[asyncio.Event] = None
+        self.refresh_gate: asyncio.Event | None = None
         # Real suspension point in the refresh handler (network latency).
         self.refresh_delay = 0.0
 
@@ -117,7 +115,7 @@ class FakeComdirect:
             "scope": "BANKING_RO BROKERAGE_RW MESSAGES_RO REPORTS_RO SESSION_RW",
         }
 
-    def count(self, method: str, path: str, *, grant: Optional[str] = None) -> int:
+    def count(self, method: str, path: str, *, grant: str | None = None) -> int:
         n = 0
         for r in self.requests:
             if r.method != method or r.url.path != path:
@@ -134,7 +132,7 @@ class FakeComdirect:
         ``"METHOD /path"``). Items are responses, exceptions or callables."""
         self.overrides.setdefault(key, []).extend(responses)
 
-    async def _take_override(self, key: str, request: httpx.Request) -> Optional[httpx.Response]:
+    async def _take_override(self, key: str, request: httpx.Request) -> httpx.Response | None:
         queue = self.overrides.get(key)
         if not queue:
             return None
@@ -424,7 +422,7 @@ def fast_retries(monkeypatch: pytest.MonkeyPatch) -> None:
 async def make_client(fake: FakeComdirect) -> AsyncIterator[Callable[..., ComdirectClient]]:
     created: list[tuple[ComdirectClient, httpx.AsyncClient]] = []
 
-    def _make(handler: Optional[Handler] = None, **kwargs: Any) -> ComdirectClient:
+    def _make(handler: Handler | None = None, **kwargs: Any) -> ComdirectClient:
         http = httpx.AsyncClient(transport=httpx.MockTransport(handler or fake.handler), timeout=5)
         kwargs.setdefault("tan_poll_interval_seconds", 0.01)
         kwargs.setdefault("tan_timeout_seconds", 2)

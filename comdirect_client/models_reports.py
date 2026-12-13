@@ -9,7 +9,7 @@ product variant.
 """
 
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any
 
 from comdirect_client._redact import HIDE, MASK, redacted_repr
 
@@ -27,9 +27,9 @@ class ProductBalance:
 
     productId: str = field(metadata=MASK)
     productType: str
-    targetClientId: Optional[str] = field(default=None, metadata=MASK)
-    clientConnectionType: Optional[str] = None
-    balance: Optional[dict[str, Any]] = field(default=None, metadata=HIDE)
+    targetClientId: str | None = field(default=None, metadata=MASK)
+    clientConnectionType: str | None = None
+    balance: dict[str, Any] | None = field(default=None, metadata=HIDE)
 
     __repr__ = redacted_repr
 

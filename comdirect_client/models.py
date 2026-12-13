@@ -10,7 +10,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Any, Optional
+from typing import Any
 
 from comdirect_client._redact import HIDE, MASK, redacted_repr
 from comdirect_client.remittance import ParsedRemittance
@@ -23,7 +23,7 @@ _TIMESTAMP_RE = re.compile(
 )
 
 
-def parse_api_date(value: Any) -> Optional[date]:
+def parse_api_date(value: Any) -> date | None:
     """Parse a comdirect ``DateString`` (``YYYY-MM-DD``) into a ``date``.
 
     Accepts the plain string the live API sends as well as the
@@ -41,11 +41,11 @@ def parse_api_date(value: Any) -> Optional[date]:
         return None
 
 
-def parse_api_timestamp(value: Any) -> Optional[datetime]:
+def parse_api_timestamp(value: Any) -> datetime | None:
     """Parse comdirect ``DateTimeString`` / ``TimestampString`` values.
 
     Handles ``YYYY-MM-DDThh:mm:ss[,.]fff…`` with ``Z``, ``±hh``, ``±hhmm`` or
-    ``±hh:mm`` offsets (Python 3.9's ``fromisoformat`` cannot). The result is
+    ``±hh:mm`` offsets (``fromisoformat`` before Python 3.11 cannot). The result is
     always normalized to UTC (``tzinfo=timezone.utc``); values without an
     offset are documented as UTC.
     Returns ``None`` for missing or unparseable values.
@@ -130,8 +130,8 @@ class AccountInformation:
     """
 
     holderName: str = field(metadata=HIDE)
-    iban: Optional[str] = field(default=None, metadata=MASK)
-    bic: Optional[str] = None
+    iban: str | None = field(default=None, metadata=MASK)
+    bic: str | None = None
 
     __repr__ = redacted_repr
 
@@ -153,9 +153,9 @@ class Account:
     currency: str
     clientId: str = field(metadata=MASK)
     accountType: EnumText
-    iban: Optional[str] = field(default=None, metadata=MASK)
-    bic: Optional[str] = None
-    creditLimit: Optional[AmountValue] = None
+    iban: str | None = field(default=None, metadata=MASK)
+    bic: str | None = None
+    creditLimit: AmountValue | None = None
 
     __repr__ = redacted_repr
 
@@ -185,7 +185,7 @@ class AccountBalance:
     """
 
     accountId: str = field(metadata=MASK)
-    account: Optional[Account]
+    account: Account | None
     balance: AmountValue
     balanceEUR: AmountValue
     availableCashAmount: AmountValue
@@ -223,16 +223,16 @@ class Transaction:
     reference: str = field(metadata=MASK)
     valutaDate: str
     newTransaction: bool
-    amount: Optional[AmountValue] = None
-    transactionType: Optional[EnumText] = None
-    remittanceInfo: Optional[str] = field(default=None, metadata=HIDE)
-    bookingDate: Optional[date] = None
-    remitter: Optional[AccountInformation] = None
-    debtor: Optional[AccountInformation] = None
-    creditor: Optional[AccountInformation] = None
-    endToEndReference: Optional[str] = field(default=None, metadata=HIDE)
-    directDebitCreditorId: Optional[str] = field(default=None, metadata=MASK)
-    directDebitMandateId: Optional[str] = field(default=None, metadata=MASK)
+    amount: AmountValue | None = None
+    transactionType: EnumText | None = None
+    remittanceInfo: str | None = field(default=None, metadata=HIDE)
+    bookingDate: date | None = None
+    remitter: AccountInformation | None = None
+    debtor: AccountInformation | None = None
+    creditor: AccountInformation | None = None
+    endToEndReference: str | None = field(default=None, metadata=HIDE)
+    directDebitCreditorId: str | None = field(default=None, metadata=MASK)
+    directDebitMandateId: str | None = field(default=None, metadata=MASK)
 
     __repr__ = redacted_repr
 
@@ -264,7 +264,7 @@ class Transaction:
         )
 
     @property
-    def valuta_date(self) -> Optional[date]:
+    def valuta_date(self) -> date | None:
         """``valutaDate`` parsed as ``date``, or ``None`` if it is invalid."""
         return parse_api_date(self.valutaDate)
 

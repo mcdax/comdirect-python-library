@@ -6,7 +6,7 @@ in :mod:`comdirect_client.http_api` for the Accept-header dance required.
 """
 
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any
 
 from comdirect_client._redact import HIDE, MASK, redacted_repr
 
@@ -18,7 +18,7 @@ class DocumentMetadata:
     archived: bool = False
     alreadyRead: bool = False
     predocumentExists: bool = False
-    dateRead: Optional[str] = None
+    dateRead: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "DocumentMetadata":
@@ -37,10 +37,10 @@ class Document:
     documentId: str = field(metadata=MASK)
     name: str = field(metadata=HIDE)
     mimeType: str
-    dateCreation: Optional[str] = None
+    dateCreation: str | None = None
     deletable: bool = False
     advertisement: bool = False
-    documentMetaData: Optional[DocumentMetadata] = None
+    documentMetaData: DocumentMetadata | None = None
 
     __repr__ = redacted_repr
 

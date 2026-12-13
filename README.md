@@ -2,7 +2,7 @@
 
 [![PyPI version](https://img.shields.io/pypi/v/comdirect-client.svg)](https://pypi.org/project/comdirect-client/)
 [![Tests](https://github.com/mcdax/comdirect-python-library/actions/workflows/tests.yml/badge.svg)](https://github.com/mcdax/comdirect-python-library/actions/workflows/tests.yml)
-[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue)](https://www.python.org/downloads/)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 Async Python client for the comdirect Banking and Brokerage API. Handles
@@ -64,7 +64,7 @@ pip install "comdirect-client @ git+https://github.com/mcdax/comdirect-python-li
 pip install "comdirect-client>=0.2"
 ```
 
-Requires Python 3.9+. Sole runtime dependency is `httpx` (0.27 or 0.28). The
+Requires Python 3.10+. Sole runtime dependency is `httpx` (0.27 or 0.28). The
 package ships type information (`py.typed`).
 
 For development:
@@ -554,7 +554,7 @@ client through `httpx.MockTransport` — complete logins, `401`/`429`/`5xx`,
 token rotation, concurrent requests, restarts with a token file, multi-page
 transaction lists. All fixture data is synthetic. README code blocks and the
 example script are checked by `tests/test_docs.py`. CI runs on Python
-3.9–3.14 and also installs the built wheel in a clean environment.
+3.10–3.14 and also installs the built wheel in a clean environment.
 
 There is no live test against the real API in this repository; such runs
 need real credentials and trigger push-TANs, so they are done manually.

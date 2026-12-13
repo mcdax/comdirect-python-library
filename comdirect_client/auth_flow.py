@@ -17,8 +17,9 @@ import asyncio
 import logging
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional
+from typing import Any
 
 from comdirect_client import http_api
 from comdirect_client._compat import wait_with_timeout
@@ -68,7 +69,7 @@ async def perform_authentication(
     client_secret: str,
     username: str,
     password: str,
-    tan_status_callback: Optional[TanStatusCallback] = None,
+    tan_status_callback: TanStatusCallback | None = None,
     tan_timeout_seconds: float = DEFAULT_POLL_TIMEOUT_SECONDS,
     tan_poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS,
     request_timeout_seconds: float = 30.0,
@@ -181,7 +182,7 @@ async def _wait_for_push_tan(
     access_token: str,
     poll_url: str,
     tan_type: str,
-    tan_status_callback: Optional[TanStatusCallback],
+    tan_status_callback: TanStatusCallback | None,
     timeout_seconds: float,
     poll_interval_seconds: float,
     request_timeout_seconds: float,
@@ -220,7 +221,7 @@ async def _wait_for_push_tan(
         if remaining <= 0:
             break
         try:
-            status: Optional[str] = await wait_with_timeout(
+            status: str | None = await wait_with_timeout(
                 http_api.poll_tan_status(
                     ctx,
                     access_token=access_token,
@@ -272,7 +273,7 @@ async def _wait_for_push_tan(
 
 
 def _notify_tan_status(
-    callback: Optional[TanStatusCallback],
+    callback: TanStatusCallback | None,
     status: str,
     data: dict[str, Any],
 ) -> None:

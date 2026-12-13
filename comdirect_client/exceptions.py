@@ -30,7 +30,7 @@ structured :class:`BusinessMessage` entries comdirect returned in the
 """
 
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -51,7 +51,7 @@ class BusinessMessage:
     args: dict[str, Any] = field(default_factory=dict, repr=False, compare=False, hash=False)
 
     @classmethod
-    def from_dict(cls, data: Any) -> Optional["BusinessMessage"]:
+    def from_dict(cls, data: Any) -> "BusinessMessage | None":
         """Build from an API dict. Returns ``None`` for malformed entries."""
         if not isinstance(data, dict):
             return None
@@ -78,8 +78,8 @@ class ComdirectAPIError(Exception):
         self,
         message: str = "",
         *,
-        status_code: Optional[int] = None,
-        messages: Optional[list[BusinessMessage]] = None,
+        status_code: int | None = None,
+        messages: list[BusinessMessage] | None = None,
     ) -> None:
         self.status_code = status_code
         self.messages: list[BusinessMessage] = list(messages or [])
@@ -145,8 +145,8 @@ class TransportError(ComdirectAPIError):
         message: str = "",
         *,
         request_sent: bool = True,
-        status_code: Optional[int] = None,
-        messages: Optional[list[BusinessMessage]] = None,
+        status_code: int | None = None,
+        messages: list[BusinessMessage] | None = None,
     ) -> None:
         super().__init__(message, status_code=status_code, messages=messages)
         self.request_sent = request_sent
@@ -167,9 +167,9 @@ class RateLimitError(ComdirectAPIError):
         self,
         message: str = "",
         *,
-        retry_after: Optional[float] = None,
-        status_code: Optional[int] = 429,
-        messages: Optional[list[BusinessMessage]] = None,
+        retry_after: float | None = None,
+        status_code: int | None = 429,
+        messages: list[BusinessMessage] | None = None,
     ) -> None:
         super().__init__(message, status_code=status_code, messages=messages)
         self.retry_after = retry_after

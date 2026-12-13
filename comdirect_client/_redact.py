@@ -1,10 +1,9 @@
 """Helpers that keep identifiers and secrets out of logs and messages."""
 
 import dataclasses
-from typing import Optional
 
 
-def mask(value: Optional[object], keep: int = 4) -> str:
+def mask(value: object | None, keep: int = 4) -> str:
     """Return ``value`` with everything but the last ``keep`` characters hidden.
 
     >>> mask("CEF00034159E45A1B640702A22632341")

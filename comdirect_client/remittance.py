@@ -20,7 +20,6 @@ Rules in short:
 """
 
 from dataclasses import dataclass, field
-from typing import Optional
 
 from comdirect_client._redact import HIDE, MASK, redacted_repr
 
@@ -49,9 +48,9 @@ class ParsedRemittance:
     """
 
     buchungstext_lines: list[str] = field(default_factory=list, metadata=HIDE)
-    end_to_end_reference: Optional[str] = field(default=None, metadata=HIDE)
-    mandate_reference: Optional[str] = field(default=None, metadata=MASK)
-    creditor_id: Optional[str] = field(default=None, metadata=MASK)
+    end_to_end_reference: str | None = field(default=None, metadata=HIDE)
+    mandate_reference: str | None = field(default=None, metadata=MASK)
+    creditor_id: str | None = field(default=None, metadata=MASK)
 
     __repr__ = redacted_repr
 
@@ -96,7 +95,7 @@ def _split_notbooked(remittance_info: str) -> list[str]:
     ]
 
 
-def parse(remittance_info: Optional[str], booking_status: Optional[str]) -> ParsedRemittance:
+def parse(remittance_info: str | None, booking_status: str | None) -> ParsedRemittance:
     """Parse ``remittanceInfo`` into Buchungstext lines plus SEPA metadata.
 
     Args:

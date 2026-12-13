@@ -74,7 +74,7 @@ import stat
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import IO, Any, Optional
+from typing import IO, Any
 
 from comdirect_client.exceptions import TokenStorageError, TokenStorageLockedError
 
@@ -120,17 +120,15 @@ class TokenPersistence:
     users who omit it only read files that were also written without one.
     """
 
-    def __init__(
-        self, storage_path: Optional[str] = None, *, binding: Optional[str] = None
-    ) -> None:
-        self.storage_path: Optional[Path] = None
+    def __init__(self, storage_path: str | None = None, *, binding: str | None = None) -> None:
+        self.storage_path: Path | None = None
         self._binding = binding
-        self._lock_file: Optional[IO[bytes]] = None
+        self._lock_file: IO[bytes] | None = None
         # Lifetime (expires_in) and refresh state of the most recently
         # loaded/saved token (see module docstring).
-        self.last_token_lifetime: Optional[int] = None
+        self.last_token_lifetime: int | None = None
         self.last_refresh_outcome_unknown = False
-        self.last_refresh_not_before: Optional[datetime] = None
+        self.last_refresh_not_before: datetime | None = None
         if storage_path is None:
             return
 
@@ -156,7 +154,7 @@ class TokenPersistence:
     # ------------------------------------------------------------------
 
     @property
-    def lock_path(self) -> Optional[Path]:
+    def lock_path(self) -> Path | None:
         if self.storage_path is None:
             return None
         return self.storage_path.with_name(self.storage_path.name + ".lock")
@@ -216,9 +214,9 @@ class TokenPersistence:
         refresh_token: str,
         token_expiry: datetime,
         *,
-        token_lifetime: Optional[int] = None,
+        token_lifetime: int | None = None,
         refresh_outcome_unknown: bool = False,
-        refresh_not_before: Optional[datetime] = None,
+        refresh_not_before: datetime | None = None,
     ) -> None:
         """Write tokens atomically with mode ``0600``. No-op if disabled."""
         if self.storage_path is None:
@@ -239,7 +237,7 @@ class TokenPersistence:
         }
         payload = json.dumps(document).encode("utf-8")
         directory = self.storage_path.parent
-        tmp_name: Optional[str] = None
+        tmp_name: str | None = None
         try:
             fd, tmp_name = tempfile.mkstemp(
                 dir=directory, prefix=f".{self.storage_path.name}.", suffix=".tmp"
@@ -267,7 +265,7 @@ class TokenPersistence:
         self.last_refresh_not_before = refresh_not_before
         logger.debug("Tokens saved to %s", self.storage_path.name)
 
-    def load_tokens(self) -> Optional[tuple[str, str, datetime]]:
+    def load_tokens(self) -> tuple[str, str, datetime] | None:
         """Read tokens from disk.
 
         Returns ``None`` if persistence is disabled, the file does not exist,
@@ -370,7 +368,7 @@ class TokenPersistence:
     # Internals
     # ------------------------------------------------------------------
 
-    def _read_file(self) -> Optional[bytes]:
+    def _read_file(self) -> bytes | None:
         assert self.storage_path is not None
         # O_NONBLOCK: opening a FIFO planted at the path must not hang; the
         # fstat check below then rejects it. No effect on regular files.
