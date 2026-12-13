@@ -30,9 +30,15 @@ Lifecycle state machine
   login results apply only to the generation they started from.
 * **Per generation** a refresh can leave two states, both saved in the token
   file: *unknown* (it may have been processed: read timeout, ``5xx``,
-  ``408``, malformed/undecodable ``200``, aborted on the wire) — never resent
-  automatically, only by :meth:`ComdirectClient.refresh_token`; *blocked*
-  until a not-before time (connect error, ``429``, refused) — for everyone.
+  ``408``, malformed/undecodable ``200``, aborted on the wire, crash) — never
+  resent automatically, only by :meth:`ComdirectClient.refresh_token`;
+  *blocked* until a not-before time (connect error, ``429``, refused, token
+  file not writable) — for everyone. A loaded block is capped at 24 h and the
+  capped end is written back.
+* **Write-ahead**: before a refresh token is sent, *unknown* is saved
+  (``fsync``); if that fails, nothing is sent. Afterwards the file is updated:
+  new tokens (success), deleted (rejected), mark withdrawn (not sent/refused)
+  or left as is (unknown). A kill mid-refresh therefore reads as *unknown*.
 * **Refresh** = one shielded task per generation; callers only wait for it.
   A caller's cancellation never aborts it; ``close()``/``logout()`` abort it
   after ``timeout_seconds`` + 1 s, which counts as *unknown*.
@@ -536,7 +542,9 @@ class ComdirectClient:
         Returns False if there is no refresh token, if it was rejected (tokens
         are dropped, the reauth callback runs), during a retry block or on any
         other failure (tokens kept). Raises :class:`ClientClosedError` after
-        :meth:`close`. Unlike the automatic refresh, this *does* resend the
+        :meth:`close` and :class:`TokenStorageError` if the token file cannot
+        be written before sending (nothing is sent; this also starts a retry
+        block). Unlike the automatic refresh, this *does* resend the
         refresh token after an unknown outcome (also one loaded from the token
         file); if the server had rotated it, that is a rejection.
         """
@@ -546,7 +554,7 @@ class ComdirectClient:
             return False
         try:
             await self._refresh(self._token_generation, force=True, resend_unknown=True)
-        except ClientClosedError:
+        except (ClientClosedError, TokenStorageError):
             raise
         except ComdirectAPIError as e:
             logger.warning("Token refresh failed: %s", type(e).__name__)
@@ -603,6 +611,8 @@ class ComdirectClient:
             logger.debug("Refresh skipped: tokens were replaced before it started")
             return
         self._check_open()
+        was_unknown = self._unknown_generation == generation
+        self._write_ahead(generation, was_unknown)
         logger.info("Refreshing token")
         try:
             tokens = await self._call_refresh_with_retry(generation, refresh_token)
@@ -616,17 +626,20 @@ class ComdirectClient:
             self._schedule_reauth(reason)
             raise
         except RefreshOutcomeUnknownError as e:
-            if self._token_generation == generation:
+            if self._token_generation == generation:  # already saved by the write-ahead
                 logger.warning("%s", e)
-                self._unknown_generation = generation
-                self._refresh_state_changed()
+                self._notify_state_change()
                 self._schedule_reauth(REASON_REFRESH_OUTCOME_UNKNOWN)
             raise
-        except ClientClosedError:
-            raise
         except ComdirectAPIError as e:
+            # Not sent (or refused): withdraw the write-ahead mark. Unexpected
+            # errors keep it — then the outcome is unknown.
             if self._token_generation == generation:
-                self._block_refresh(e)
+                self._unknown_generation = generation if was_unknown else None
+                if isinstance(e, ClientClosedError):
+                    self._refresh_state_changed()
+                else:
+                    self._block_refresh(e)
             raise
         if self._token_generation != generation:
             logger.info("Refresh result discarded: tokens were replaced meanwhile")
@@ -641,6 +654,20 @@ class ComdirectClient:
         )
         self._start_refresh_task()
         logger.info("Token refreshed, expires in %ds", tokens.expires_in)
+
+    def _write_ahead(self, generation: int, was_unknown: bool) -> None:
+        """Persist "outcome unknown" before the refresh token is sent, so a
+        crash or kill mid-refresh is recognized after a restart. If the file
+        cannot be written, nothing is sent (:class:`TokenStorageError`, and
+        a retry block against a hot loop)."""
+        self._unknown_generation = generation
+        try:
+            self._save_tokens_to_storage(raise_errors=True)
+        except TokenStorageError as e:
+            self._unknown_generation = generation if was_unknown else None
+            logger.error("Token refresh not sent: the token file cannot be written")
+            self._block_refresh(e)
+            raise
 
     async def _call_refresh_with_retry(
         self, generation: int, refresh_token: str
@@ -1287,9 +1314,11 @@ class ComdirectClient:
         logger.debug("Tokens cleared (memory + storage)")
 
     def _new_generation(self) -> None:
-        """New token set: forget per-token refresh state, wake the loop."""
+        """New token set: forget per-token refresh state (also a reauth job
+        loaded from the token file), wake the loop."""
         self._token_generation += 1
         self._unknown_generation = None
+        self._pending_reauth = None
         self._refresh_failures = 0
         self._refresh_not_before = 0.0
         self._refresh_block_error = None
@@ -1309,7 +1338,7 @@ class ComdirectClient:
             raise TokenExpiredError("Not authenticated")
         return self._access_token
 
-    def _save_tokens_to_storage(self) -> None:
+    def _save_tokens_to_storage(self, *, raise_errors: bool = False) -> None:
         if not (self._access_token and self._refresh_token and self._token_expiry):
             return
         blocked_for = self._refresh_not_before - time.monotonic()
@@ -1325,6 +1354,8 @@ class ComdirectClient:
                 ),
             )
         except TokenStorageError as e:
+            if raise_errors:
+                raise
             logger.warning("Failed to save tokens to storage: %s", e)
 
     def _try_restore_tokens(self) -> None:
@@ -1341,14 +1372,16 @@ class ComdirectClient:
         self._access_token, self._refresh_token, self._token_expiry = tokens
         self._token_lifetime = storage.last_token_lifetime
         self._new_generation()
+        blocked_for = capped = 0.0
         if storage.last_refresh_not_before is not None:
             blocked_for = (storage.last_refresh_not_before - _utc_now()).total_seconds()
-            self._refresh_not_before = time.monotonic() + min(
-                max(blocked_for, 0.0), _MAX_REFRESH_BLOCK
-            )
+            capped = min(max(blocked_for, 0.0), _MAX_REFRESH_BLOCK)
+            self._refresh_not_before = time.monotonic() + capped
         if storage.last_refresh_outcome_unknown:
             self._unknown_generation = self._token_generation
             self._pending_reauth = REASON_REFRESH_OUTCOME_UNKNOWN
+        if capped < blocked_for:
+            self._save_tokens_to_storage()  # keep the capped end absolute across restarts
         logger.info("Tokens restored from storage")
 
     # ------------------------------------------------------------------
