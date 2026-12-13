@@ -33,7 +33,7 @@ wrapped (yet): the single-account balance endpoint, order dimensions
 ## Features
 
 - **Full OAuth2 + TAN auth** — 5-step flow, push-TAN polling, session activation; concurrent `authenticate()` calls share one login (one TAN).
-- **Automatic token refresh** — background task refreshes 120s before expiry; single-flight refresh, one coordinated refresh + retry on `401`; a refresh that may have reached the server is never resent automatically (single-use refresh tokens), unsent ones back off with a shared retry block.
+- **Automatic token refresh** — background task refreshes 120s before expiry; single-flight refresh, one coordinated refresh + retry on `401`; transient refresh failures are retried with backoff (safe: comdirect answers a reused refresh token with `invalid_grant`, verified live), then refreshes pause for everyone.
 - **Token persistence** — optional versioned token file bound to client id, user and API origin; atomic `0600` writes, locked against concurrent use.
 - **Explicit logout** — `logout()` revokes the tokens server-side and tells you whether the server confirmed it.
 - **Banking endpoints** — balances + transactions (incl. `>500` pagination helper).
@@ -42,7 +42,7 @@ wrapped (yet): the single-account balance endpoint, order dimensions
 - **Reports endpoint** — `allbalances` cross-product view (accounts, depots, cards, loans).
 - **Verified `remittanceInfo` parser** — 37/35-char windows, SEPA label extraction, whitespace normalization.
 - **Typed dataclasses** — `Account`, `AccountBalance`, `Transaction`, `Depot`, `DepotPosition`, `Order`, `Document`, `ProductBalance`, etc.
-- **Typed errors** — library failures are raised as subclasses of `ComdirectAPIError` (rate limits with `retry_after`, transport problems, unknown refresh outcomes, unexpected responses, structured `BusinessMessage`s). Programming errors such as invalid arguments raise `ValueError`.
+- **Typed errors** — library failures are raised as subclasses of `ComdirectAPIError` (rate limits with `retry_after`, transport problems, unexpected responses, structured `BusinessMessage`s). Programming errors such as invalid arguments raise `ValueError`.
 - **Privacy-aware** — model `repr()`s mask identifiers and hide names/IBAN/remittance text; exception texts carry no response values.
 - **Configurable TAN timing** — if your phone approval takes longer than 60s.
 
@@ -148,7 +148,7 @@ is keyword-only.
 - Use as an async context manager (`async with ComdirectClient(...) as client:`), or call `await client.close()` on shutdown.
 - `base_url` must be `https`. Plain `http` is only accepted with `allow_insecure_http=True` (local test servers). Polling links returned by the server are only followed if they are relative or point to the same origin.
 - `token_storage_path` enables persistent login across process restarts — see [Token management](#token-management).
-- `reauth_callback(reason)` runs (sync or async) when the stored refresh token was rejected and the tokens were dropped (`"token_refresh_failed"` / `"automatic_refresh_failed"`), or when a refresh had an unknown outcome and the tokens are kept but not resent automatically (`"refresh_outcome_unknown"`, also for such a state loaded from the token file).
+- `reauth_callback(reason)` runs (sync or async) when the stored refresh token was rejected and the tokens were dropped (`"token_refresh_failed"` / `"automatic_refresh_failed"`).
 - `tan_status_callback(status, data)` fires during push-TAN polling — status is one of `"requested"`, `"pending"`, `"approved"`, `"timeout"`. It may be sync or return an awaitable (e.g. an `async def`), which is awaited inline — keep it short, the login waits for it. Errors in it are logged and swallowed.
 - Timing parameters are validated: `token_refresh_threshold_seconds` 1–3600 (capped at half the token lifetime at runtime), `timeout_seconds` > 0, `tan_poll_interval_seconds` < `tan_timeout_seconds`. The TAN timeout is a hard deadline for the polling phase: a poll still running when it expires is cancelled, and an approval that arrives later is not accepted (`TANTimeoutError`) — also when a blocked event loop delays the deadline check. Steps 4b/5 after the approval use the normal `timeout_seconds`.
 - `http_client` lets you pass a pre-configured `httpx.AsyncClient` (proxies, custom transport); the client does not close it. Redirects are never followed.
@@ -157,10 +157,10 @@ is keyword-only.
 
 | Method | What it does |
 |---|---|
-| `await authenticate()` | Runs the full 5-step flow and triggers a push-TAN. Concurrent calls share one login. A failed login leaves existing tokens untouched and is never retried automatically (five unanswered TAN challenges lock the online banking access). `logout()` and `close()` cancel a running login: waiting callers then get `AuthenticationError` (logout) or `ClientClosedError` (close) — `CancelledError` only if the caller itself was cancelled; a login requested during `logout()` starts after it. Called from a reauth callback that was scheduled before a `logout()`, it raises `AuthenticationError` without contacting the server (a stale callback cannot undo a logout). Raises `AuthenticationError`, `TANTimeoutError`, `SessionActivationError`, plus `TransportError` / `RateLimitError` / `ServerError` for transport/server problems. Only push-TAN (`P_TAN_PUSH`) is supported headlessly: it is requested explicitly (not yet verified against the live API); if comdirect still answers with another method, `AuthenticationError` asks you to set push-TAN as the preferred TAN method in the comdirect app (no polling). |
-| `await refresh_token()` | Refreshes the token pair now. Returns `False` if there is no refresh token, if it was rejected (tokens dropped, reauth callback runs), during a retry block, or on any other failure (tokens kept). After an unknown outcome it *does* resend the current refresh token (opt-in; a rotated token is then rejected). Raises `TokenStorageError` if the token file cannot be marked before sending (write-ahead, see below; nothing is sent). Normally the background task does this for you. |
-| `await logout()` | Cancels a running login, the background task and running reauth callbacks, waits for a refresh already on the wire (at most `timeout_seconds` + 1 s; an aborted refresh counts as unknown outcome and is never resent), refreshes an expired access token unless the last refresh had an unknown outcome, revokes the tokens (`DELETE /oauth/revoke`) with a valid access token and deletes them locally, including the token file. Returns `True` only if the server confirmed with `200`/`204`; `False` (no valid access token, revoke failed or not confirmed) means the refresh token may still be valid server-side until it expires. Local state is cleared in every case (also on errors/cancellation); a token file that cannot be deleted raises `TokenStorageError`. A `close()` started meanwhile waits for the logout (refresh and revoke included). The next use needs a new TAN. |
-| `await close()` | Lets a `logout()` that already began finish, stops background work, waits (at most `timeout_seconds` + 1 s) for a refresh already on the wire so a rotated token is saved (otherwise the refresh is aborted and stays an unknown outcome), closes the HTTP client and releases the token-file lock. Concurrent calls wait for the same cleanup; cancelling a caller does not abort it (the file stays locked until it is done). Tokens are kept (memory and file) for the next start. Afterwards network operations (API calls, `authenticate()`, `refresh_token()`, `logout()`) raise `ClientClosedError`; `close()` stays a no-op. |
+| `await authenticate()` | Runs the full 5-step flow and triggers a push-TAN. Concurrent calls share one login. A failed login leaves existing tokens untouched and is never retried automatically (five unanswered TAN challenges lock the online banking access). `logout()` and `close()` cancel a running login: waiting callers then get `AuthenticationError` (logout) or `ClientClosedError` (close) — `CancelledError` only if the caller itself was cancelled; a login requested during `logout()` starts after it. Called from a reauth callback that was scheduled before a `logout()`, it raises `AuthenticationError` without contacting the server (a stale callback cannot undo a logout). Raises `AuthenticationError`, `TANTimeoutError`, `SessionActivationError`, plus `TransportError` / `RateLimitError` / `ServerError` for transport/server problems. Only push-TAN (`P_TAN_PUSH`) is supported headlessly: it is requested explicitly (verified against the live API); if comdirect still answers with another method, `AuthenticationError` asks you to set push-TAN as the preferred TAN method in the comdirect app (no polling). |
+| `await refresh_token()` | Refreshes the token pair now (transient failures are retried first, see below). Returns `False` if there is no refresh token, if it was rejected (tokens dropped, reauth callback runs), during a refresh pause, or on any other failure (tokens kept). Normally the background task does this for you. |
+| `await logout()` | Cancels a running login, the background task and running reauth callbacks, waits for a refresh already on the wire (at most `timeout_seconds` + 1 s, then it is aborted), refreshes an expired access token, revokes the tokens (`DELETE /oauth/revoke`) with a valid access token and deletes them locally, including the token file. Returns `True` only if the server confirmed with `200`/`204`; `False` (no valid access token, revoke failed or not confirmed) means the refresh token may still be valid server-side until it expires. Local state is cleared in every case (also on errors/cancellation); a token file that cannot be deleted raises `TokenStorageError`. A `close()` started meanwhile waits for the logout (refresh and revoke included). The next use needs a new TAN. Awaited inside the reauth callback it raises `RuntimeError` (see below). |
+| `await close()` | Lets a `logout()` that already began finish, stops background work, waits (at most `timeout_seconds` + 1 s) for a refresh already on the wire so a rotated token is saved (otherwise the refresh is aborted; if the server had processed it, the next start needs a new login), closes the HTTP client and releases the token-file lock. Concurrent calls wait for the same cleanup; cancelling a caller does not abort it (the file stays locked until it is done). Tokens are kept (memory and file) for the next start. Afterwards network operations (API calls, `authenticate()`, `refresh_token()`, `logout()`) raise `ClientClosedError`; `close()` stays a no-op. Awaited inside the reauth callback it raises `RuntimeError` (see below). |
 | `is_authenticated()` | True if tokens are loaded (even if expired — the refresh token may still be valid). |
 | `get_token_expiry()` | The current access token's expiry as a UTC-aware `datetime`. |
 | `register_reauth_callback(cb)` / `register_tan_status_callback(cb)` | Replace the callbacks after construction. |
@@ -346,13 +346,17 @@ don't need to call `refresh_token()` yourself.
 
 Refresh behaviour:
 
+comdirect rotates the refresh token on every refresh and invalidates all older
+access tokens; a reused refresh token only gets `400 invalid_grant` and breaks
+nothing else (verified live, see `COMDIRECT_API.md` Step 6). The client builds
+on that:
+
 - **Single-flight**: concurrent requests that need a refresh share one refresh call. A refresh started for tokens that a login has replaced meanwhile never sends anything.
-- **401**: the request is repeated once after one coordinated refresh. A second `401` raises `TokenExpiredError` but keeps the tokens (a `401` can also mean a missing scope for that endpoint).
+- **401**: the request is repeated once after one coordinated refresh. A request that raced a refresh (its token was invalidated by it) is repeated with the new token without another refresh. A second `401` raises `TokenExpiredError` but keeps the tokens (a `401` can also mean a missing scope for that endpoint).
 - **Rejected refresh token** (`invalid_grant` or `invalid_token` with `400`/`401`; `401` without error code): tokens are dropped from memory and file, the reauth callback runs once, requests raise `TokenExpiredError`.
-- **Write-ahead**: with a token file, every refresh first saves "outcome unknown" (`fsync`) and only then sends the refresh token; afterwards the file gets the new tokens, is deleted (rejected) or the mark is withdrawn (not sent). A crash or kill during a refresh is therefore an unknown outcome after the restart. If the mark cannot be written, nothing is sent (`TokenStorageError`, retry block).
-- **Unknown outcome** (read timeout, connection lost after sending, `5xx` incl. `503`, `408`, malformed or undecodable `200`, a refresh aborted on the wire by `close()`/`logout()`, a crash mid-refresh): the server may already have rotated the single-use refresh token, so it is **not resent automatically** — also not after a restart, because this state is saved in the token file. Tokens are kept and the access token is used while it is valid; then requests raise `RefreshOutcomeUnknownError`. The reauth callback runs once with `"refresh_outcome_unknown"`. Call `refresh_token()` to resend explicitly or `authenticate()` for a new login.
-- **Not sent / refused** (connection errors, `429`, `invalid_client` and other refused requests): tokens are kept. Connection errors and `429` are retried twice within the call (honouring `Retry-After` up to 30 s). After that a shared retry block applies to every caller, including the background loop (`Retry-After` or exponential backoff 5 s → 60 s); requests that need a refresh meanwhile raise immediately (`RateLimitError` with the remaining `retry_after`, `TransportError`, ...). The block (at most 24 h; a longer stored block is capped once and written back) is saved in the token file and still applies after a restart (then as `RateLimitError`).
-- The background task runs until `close()`/`logout()`. It waits for a new login after a rejected token or an unknown outcome and picks up new tokens (also from a login inside the reauth callback) and new expiry times immediately.
+- **Transient failures** (connection errors, timeouts, `5xx` incl. `503`, `408`, `429`, malformed or undecodable `200`): retried twice within the call with the same refresh token (backoff 1 s, 2 s; `Retry-After` honoured up to 30 s). If the lost attempt had been processed, the retry gets `invalid_grant` — the same end state as a rejected token; if not, it succeeds and saves a push-TAN.
+- **Pause**: when the retries are used up, and after other refused requests (`invalid_client`, `403`, ...), the tokens are kept and refreshes pause for every caller, including the background loop (`Retry-After` or exponential backoff 5 s → 60 s, at most 24 h). Requests that need a refresh meanwhile use the access token while it is valid, otherwise raise immediately (`RateLimitError` with the remaining `retry_after`, `TransportError`, `ServerError`, ...). The pause lives in memory only; a new token set (login) ends it.
+- The background task runs until `close()`/`logout()`. It waits for a new login after a rejected token and picks up new tokens (also from a login inside the reauth callback) and new expiry times immediately.
 
 ### Persistence
 
@@ -368,12 +372,12 @@ async with ComdirectClient(
 
 The token file (format version 2):
 
-- also stores the refresh state: `refresh_outcome_unknown` (the last refresh may have been processed — not resent automatically, the reauth callback gets `"refresh_outcome_unknown"` on the first `async with`/call after the restart) and `refresh_not_before` (UTC end of the retry block). Both fields are optional; any `refresh_outcome_unknown` other than missing or `false` (also `null`) counts as `true`. `refresh_outcome_unknown` is set *before* each refresh is sent (write-ahead). A `token_expiry` outside 1970–9000 makes the file unusable (warning, new login); a `token_lifetime` outside 1–86400 s is ignored.
-
+- stores access token, refresh token, expiry and lifetime. Unknown fields are ignored. A `token_expiry` outside 1970–9000 makes the file unusable (warning, new login); a `token_lifetime` outside 1–86400 s is ignored.
+- is saved **best effort**: if writing fails, a warning is logged and the client keeps working in memory (worst case after a restart: one new login). Only `logout()` raises `TokenStorageError` when it cannot delete the file.
 - is **bound** to `client_id`, username and the API origin (stored as a SHA-256 digest). Files written for other credentials, other origins, or in the old unversioned 0.1.x format are ignored with an info log and the client asks for a new login, which then overwrites the file. **Upgrading from 0.1.x therefore needs one new TAN.**
-- is written **atomically and durably**: unique temp file in the same directory (`mkstemp`, mode `0600`), `fsync`, `os.replace`, then `fsync` of the directory. An I/O error of that directory `fsync` (e.g. `EIO`, `ENOSPC`) fails the save with `TokenStorageError` — for a refresh this means nothing is sent; filesystems that cannot `fsync` directories (`EINVAL`, `ENOTSUP`, Windows) are accepted. A symlink at the target is replaced, never followed.
+- is written **atomically and durably**: unique temp file in the same directory (`mkstemp`, mode `0600`), `fsync`, `os.replace`, then (best effort) `fsync` of the directory. A symlink at the target is replaced, never followed.
 - is **only read if safe** (POSIX): regular file, owned by the current user, no group/other permissions, not a symlink. Otherwise the file is ignored with a warning — not silently `chmod`-ed, because such a file may already have leaked; the following login rotates the tokens and rewrites the file with `0600`.
-- is **locked**: the client holds an exclusive `flock` on `<file>.lock` from construction until `close()`. A second client or process using the same file gets `TokenStorageLockedError`. Sharing one token file would make both refresh with the same single-use refresh token and log each other out — use one file per process. On Windows (no `fcntl`) no lock is taken; do not share token files there.
+- is **locked**: the client holds an exclusive `flock` on `<file>.lock` from construction until `close()`. A second client or process using the same file gets `TokenStorageLockedError`. Sharing one token file would make both refresh with the same single-use refresh token and invalidate each other's access tokens — use one file per process. On Windows (no `fcntl`) no lock is taken; do not share token files there.
 - is deleted by `logout()` and when the refresh token is rejected.
 - lives in a **trusted, private directory**: the path is made absolute once (the directory is resolved, a symlink at the file itself is not followed), so a later `chdir` does not matter. Use a directory only your user can write (e.g. `0700`) — whoever can write it can replace or delete the file between our checks. A FIFO or other special file at the token or lock path is rejected without blocking.
 
@@ -386,8 +390,6 @@ async def on_reauth(reason: str) -> None:
     # reason is one of:
     #   "token_refresh_failed"        — refresh during a request/refresh_token() was rejected
     #   "automatic_refresh_failed"    — the background refresh was rejected
-    #   "refresh_outcome_unknown"     — a refresh may or may not have been processed;
-    #                                   tokens are kept but not resent automatically
     await notify_admin(f"comdirect reauth required: {reason}")
 
 async with ComdirectClient(..., reauth_callback=on_reauth) as client:
@@ -395,23 +397,16 @@ async with ComdirectClient(..., reauth_callback=on_reauth) as client:
 ```
 
 The callback may be sync or return any awaitable. It runs once per rejected
-refresh token (after the tokens were dropped) or unknown refresh outcome
-(also one loaded from the token file), in its own task and without any lock
-held: the failing request does not wait for it, and it may call
+refresh token (after the tokens were dropped), in its own task and without any
+lock held: the failing request does not wait for it, and it may call
 `authenticate()` — tokens obtained that way are kept and the background
-refresh continues with them. It does not run for failures that were not sent,
-during `logout()` or after `close()`. `logout()` and `close()` cancel running
+refresh continues with them. It does not run for transient failures, during
+`logout()` or after `close()`. `logout()` and `close()` cancel running
 callbacks; a callback scheduled before a `logout()` that still calls
-`authenticate()` gets `AuthenticationError` (a callback may call `logout()`
-and then `authenticate()` itself). A callback may also `await client.close()`
-(it is not cancelled by that close). If a running `close()`/`logout()` is
-waiting for the callback — e.g. a `finally: await client.close()` or
-`logout()` — the call returns at once instead of waiting for itself
-(`logout()` returns `False`; during `close()` it raises `ClientClosedError`).
-This applies to calls awaited directly in the callback, not in tasks it
-spawns. A pending `"refresh_outcome_unknown"` loaded from the token file is
-dropped when the tokens change before the callback started (refresh, login,
-logout).
+`authenticate()` gets `AuthenticationError`. Awaiting `close()` or `logout()`
+inside the callback raises `RuntimeError` (both wait for the callback, so
+they would wait for themselves); schedule them instead, e.g.
+`asyncio.create_task(client.close())`.
 
 ---
 
@@ -425,7 +420,6 @@ Library failures are raised as subclasses of `ComdirectAPIError` (including `Tok
 | `TANTimeoutError` | Push-TAN not approved within `tan_timeout_seconds` |
 | `SessionActivationError` | PATCH session activation failed |
 | `TokenExpiredError` | Not authenticated, refresh token rejected, `401` even after a refresh, or a refresh needed while `logout()` runs |
-| `RefreshOutcomeUnknownError` | A refresh may have been processed (timeout after sending, `5xx`, `408`, malformed/undecodable `200`, aborted on the wire, crash mid-refresh); not resent automatically (also after a restart), original error in `__cause__` if there was one |
 | `ClientClosedError` | Network operations (API calls, `authenticate()`, `refresh_token()`, `logout()`) after `close()` began |
 | `TransportError` | Connection/protocol failure and every other `httpx` error (`request_sent` tells whether the server may have seen the request) |
 | `NetworkTimeoutError` | Timeout (subclass of `TransportError`) |

@@ -600,8 +600,9 @@ async def oauth_refresh(
 ) -> TokenResponse:
     """Step 6: refresh the access + refresh tokens.
 
-    Neither the PDF nor the Swagger documents the refresh error answers, so
-    the mapping follows RFC 6749 §5.2 / RFC 6750 §3.1:
+    Neither the PDF nor the Swagger documents the refresh error answers; the
+    mapping follows RFC 6749 §5.2 / RFC 6750 §3.1. Verified live
+    (2026-12-13): a used refresh token is answered with ``400 invalid_grant``.
 
     * ``400``/``401`` with ``invalid_grant`` or ``invalid_token``, and
       ``401`` without an error code → :class:`TokenExpiredError` (the refresh
@@ -617,8 +618,8 @@ async def oauth_refresh(
       ``200`` → :class:`ResponseFormatError`, transport failures →
       :class:`TransportError` / :class:`NetworkTimeoutError`.
 
-    BusinessMessages are attached in every case. Which of these mean the
-    request may have been processed is decided by the client.
+    BusinessMessages are attached in every case. Which of these are retried
+    is decided by the client.
     """
     what = "Token refresh"
     response = await send(
@@ -660,8 +661,9 @@ async def oauth_revoke(ctx: ApiContext, *, access_token: str) -> None:
 
     The PDF example sends only ``Accept``, ``Content-Type`` and
     ``Authorization`` (no ``x-http-request-info``), like the other
-    ``/oauth`` calls; we follow it. Not verified against production (see
-    COMDIRECT_API.md, Step 7).
+    ``/oauth`` calls; we follow it. Verified live (2026-12-13): ``204`` with the
+    current access token, ``401`` with an older one (see COMDIRECT_API.md,
+    Step 7).
     """
     what = "Token revoke"
     response = await send(
@@ -680,7 +682,8 @@ async def oauth_revoke(ctx: ApiContext, *, access_token: str) -> None:
 
 _SESSIONS_PATH = "/api/session/clients/user/v1/sessions"
 ONCE_AUTH_INFO_HEADER = "x-once-authentication-info"
-# Step 3 request header: ask for a push-TAN instead of the preferred method.
+# Step 3 request header: ask for a push-TAN instead of the preferred method
+# (verified live 2026-12-13: works on the first validate call).
 REQUEST_PUSH_TAN = '{"typ":"P_TAN_PUSH"}'
 
 

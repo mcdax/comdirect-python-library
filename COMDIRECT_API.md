@@ -109,17 +109,18 @@ x-http-request-info: {"clientRequestId": {"sessionId": "{same_session_id}", "req
 x-once-authentication-info: {"typ":"P_TAN_PUSH"}
 ```
 
-**Requesting push-TAN (not yet verified live)**: without an
+**Requesting push-TAN (verified live 2026-12-13)**: without an
 `x-once-authentication-info` request header the server creates a challenge of
 the user's *preferred* TAN method (PDF §2.3) — e.g. a photoTAN, which a
 headless client cannot answer, while the challenge still counts towards the
 lock after five unanswered challenges. The PDF describes the header
 `{"typ":"P_TAN_PUSH"}` only for the *repeated* validate call (switching to
 another method after the first challenge); this library sends it on the
-first call. Whether comdirect accepts it there has not been verified against
-the live API yet. If the response still carries another `typ` (push-TAN not
-set up), the library stops without polling and asks the user to set push-TAN
-as the preferred method in the comdirect app.
+first call. Verified against production: with the header on the **first**
+validate call the server triggers a push-TAN, and after approval the login
+completes. Not verified: the answer when push-TAN is not available for the
+account. If the response carries another `typ`, the library stops without
+polling and asks the user to set up push-TAN in the comdirect app.
 
 **Body**:
 ```json
@@ -341,18 +342,37 @@ grant_type=refresh_token
 refresh_token=1234567890_Refresh-Token__1234567890
 ```
 
-**Error responses**: neither the PDF nor the Swagger documents them. The
-library follows RFC 6749 §5.2 / RFC 6750 §3.1 (not verified against
-production): `invalid_grant` or `invalid_token` (with `400` or `401`; a
+**Behaviour verified live (2026-12-13)** against the production API:
+
+1. A refresh answers `200` with `token_type: bearer`, `expires_in: 599`,
+   scope `BANKING_RW BROKERAGE_RW MESSAGES_RO REPORTS_RO SESSION_RW` and a
+   **new refresh token** (rotation).
+2. Sending the old (already used) refresh token again →
+   `400 {"error":"invalid_grant","error_description":"Invalid refresh token"}`.
+   Refresh tokens are single-use.
+3. That reuse breaks nothing else: the new refresh token from (1) still
+   works afterwards (`200`). No lock of the token family, no account lock.
+4. A refresh invalidates **all older access tokens** at once: an API call with
+   an older access token gets `401` without body and without `Content-Type`;
+   only the newest access token works.
+
+Consequence for clients: resending a refresh whose answer was lost is
+harmless. If the first attempt was processed, the resend gets
+`400 invalid_grant` (→ new login, which was unavoidable anyway: the rotated
+token is lost and the old access token is dead); if it was not processed, the
+resend succeeds and saves a push-TAN. This library therefore retries
+transient refresh failures (transport errors, timeouts, `5xx`, `408`, `429`
+with `Retry-After`, malformed `200`) up to twice with backoff. A request that
+raced a refresh gets `401` (its token was invalidated) and is repeated with
+the new token.
+
+**Error responses**: neither the PDF nor the Swagger documents them. Besides
+the verified `400 invalid_grant` above, the library follows RFC 6749 §5.2 /
+RFC 6750 §3.1: `invalid_grant` or `invalid_token` (with `400` or `401`; a
 public report saw `invalid_token` for refreshes in practice) and a `401`
 without error code mean the refresh token is dead → new login. A `403` is not
-treated as a rejection. `invalid_client`,
-`unauthorized_client`, `invalid_request` etc. say nothing about the refresh
-token → it is kept. Because refresh tokens are single-use, a refresh whose
-answer was lost (read timeout, connection reset after sending, `5xx`, `408`,
-unparseable or undecodable `200`, or a refresh aborted on the wire) is
-**not** repeated automatically — also not after a restart, the token file
-keeps that state: the server may already have rotated the token.
+treated as a rejection. `invalid_client`, `unauthorized_client`,
+`invalid_request` etc. say nothing about the refresh token → it is kept.
 
 **Response** (200 OK):
 ```json
@@ -361,9 +381,12 @@ keeps that state: the server may already have rotated the token.
   "token_type": "bearer",
   "refresh_token": "1234567890_Refresh-Token_NEU_4567890",
   "expires_in": 599,
-  "scope": "BANKING_RO BROKERAGE_RW SESSION_RW"
+  "scope": "BANKING_RW BROKERAGE_RW MESSAGES_RO REPORTS_RO SESSION_RW"
 }
 ```
+
+(Scope as observed live on 2026-12-13; the PDF example shows
+`BANKING_RO BROKERAGE_RW SESSION_RW`.)
 
 **Store**:
 - `access_token` - **New access token for banking operations**
@@ -371,16 +394,16 @@ keeps that state: the server may already have rotated the token.
 - `expires_in` - Calculate next refresh time
 
 **Error Handling**:
-- **If refresh fails**: Restart full authentication flow from Step 1
-- **If refresh times out**: Restart full authentication flow from Step 1
-- **If token expired**: Restart full authentication flow from Step 1
+- **Refresh token rejected** (`invalid_grant` / `invalid_token`): restart the full authentication flow from Step 1
+- **Refresh times out / `5xx`**: retry with the same refresh token (safe, see above); restart the full flow only if the retry is rejected
 
 **Best Practices**:
 1. Set a timer to refresh tokens 1-2 minutes before expiration
 2. Store token expiration timestamp: `current_time + expires_in`
 3. Always update both access and refresh tokens after successful refresh
-4. Implement automatic retry with full auth flow on refresh failure
-5. Never use an expired refresh token (will fail)
+4. Retry transient refresh failures with the same refresh token; fall back to the full auth flow only on `invalid_grant`
+5. Never use an expired or already used refresh token (will fail with `400 invalid_grant`)
+6. After a refresh, use only the new access token — all older ones are invalid
 
 **Refresh Logic Pseudocode**:
 ```
@@ -435,7 +458,11 @@ Authorization: Bearer {access_token}
 
 After a successful revoke, both the access token, refresh token, and the session-TAN are invalid — a subsequent API call must go through the full authentication flow again (Steps 1-5).
 
-This endpoint is documented in PDF §3.1.2 but not covered by the Swagger. Not verified against the live API by this document's tests (to avoid invalidating the test session).
+This endpoint is documented in PDF §3.1.2 but not covered by the Swagger. **Verified live (2026-12-13)**:
+
+- `DELETE /oauth/revoke` with the **current** access token → `204`.
+- Afterwards a refresh with the last refresh token → `400 invalid_grant`.
+- Revoke with an **older** access token (one replaced by a refresh) → `401`.
 
 ---
 
@@ -952,9 +979,9 @@ Cross-checked against the comdirect online banking web UI for the account under 
 **Error**: 401 Unauthorized on banking operations
 **Solution**: Token expired - refresh token using Step 6, or restart full authentication if refresh fails
 
-### 8. Refresh Token Expired
-**Error**: 401 on token refresh endpoint
-**Solution**: Refresh token also expired - restart full authentication flow from Step 1
+### 8. Refresh Token Expired or Already Used
+**Error**: `400 invalid_grant` ("Invalid refresh token", verified live) on the token refresh endpoint
+**Solution**: Refresh token expired or already used (single-use, rotated on every refresh) - restart full authentication flow from Step 1
 
 ### 9. Online banking lockout from TAN abuse
 **Warning** (PDF §2.3, §2.4):
@@ -1096,14 +1123,14 @@ If Step 3 or 4 fails:
 - Step 5 token also has a limited lifetime specified in the `expires_in` response field (typically ~10 minutes)
 - **IMPORTANT**: Always read `expires_in` from the token response - do not hardcode the duration
 - **IMPORTANT**: Use Step 6 (Token Refresh) to renew tokens before expiration
-- If refresh fails or token already expired, restart full authentication from Step 1
+- If the refresh token is rejected (`invalid_grant`), restart full authentication from Step 1; transient refresh failures can be retried with the same refresh token
 
 **Token Lifecycle**:
 1. After Step 5: Token valid for `expires_in` seconds (from response)
 2. Before expiration: Refresh token using Step 6 (recommended: 2 minutes before `expires_in`)
 3. Token refreshed: New token with new `expires_in` validity period
 4. Repeat refresh cycle to maintain continuous access
-5. If refresh fails: Restart full authentication
+5. If the refresh token is rejected: Restart full authentication
 
 ---
 
@@ -1243,6 +1270,7 @@ If Step 3 or 4 fails:
 
 ## Changelog
 
+- **2026-12-13 (live)**: Verified against production: push-TAN requested on the first validate call works; refresh rotates the refresh token, a used refresh token gets `400 invalid_grant` without locking anything else, a refresh invalidates all older access tokens (`401` without body); revoke answers `204` with the current access token and `401` with older ones, afterwards the refresh token is dead. Updated Steps 3, 6 and 7.
 - **2026-12-13**: Re-checked against the official PDF and Swagger (no live calls): session id format (max. 32 hex chars), request id uniqueness, provenance of brokerage/document filters (see the correction under "Brokerage date / timestamp filter conventions"). Anonymized the remittance sample table (synthetic values of identical length).
 - **2026-04-16**: Verified every read-only library method against the production API on a real account.
   - **Brokerage / messages / reports endpoints confirmed working**: `get_depots`, `get_depot_positions`, `get_depot_position`, `get_depot_transactions`, `get_depot_orders`, `get_instrument`, `get_documents`, `get_document_content`, `get_all_balances` — all returned 200 and correctly-shaped data on a test account with depots, positions and PostBox documents.

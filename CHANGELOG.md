@@ -20,10 +20,11 @@ First release after 0.1.0. Compared with the published 0.1.0 wheel:
   `datetime.now(timezone.utc)`. Model timestamps are UTC-aware too.
 - **Reauth callback**: the reason `"api_request_unauthorized"` (0.1.0: a
   request got `401` and the refresh failed) no longer exists — that case now
-  reports `"token_refresh_failed"`. New reason `"refresh_outcome_unknown"`
-  (tokens kept, see below). 0.1.0 called the callback without awaiting a
+  reports `"token_refresh_failed"`. 0.1.0 called the callback without awaiting a
   returned coroutine; it is now awaited (any awaitable) in its own task, and
-  the failing request no longer waits for it.
+  the failing request no longer waits for it. Awaiting `close()`/`logout()`
+  inside the callback raises `RuntimeError`; schedule them with
+  `asyncio.create_task()`.
 - **Dependencies**: 0.1.0 declared `pydantic>=2,<3` without using it; 0.2.0
   depends on `httpx` (0.27–0.28) only. Declare `pydantic` yourself if your
   application relied on it being installed transitively.
@@ -48,9 +49,9 @@ First release after 0.1.0. Compared with the published 0.1.0 wheel:
   | login: `429` / `5xx` | `AuthenticationError` | `RateLimitError` / `ServerError` |
   | refresh `401` | tokens cleared, callback `"token_refresh_failed"` | `invalid_token`/no code → same; `invalid_client` etc. → `AuthenticationError`, tokens kept |
   | refresh `400 invalid_grant` / `invalid_token` | `refresh_token()` → `False`, tokens kept (background loop then cleared them and stopped) | tokens cleared, callback, `TokenExpiredError` |
-  | refresh timeout / `5xx` / `408` / malformed or undecodable `200` / aborted by `close()`/`logout()` | `False`; background loop cleared the tokens, called `"automatic_refresh_failed"` and stopped | `RefreshOutcomeUnknownError`, tokens kept, not resent automatically (also after a restart), callback `"refresh_outcome_unknown"` |
-  | refresh connect error | raw `httpx.ConnectError` (background loop retried every 10 s) | retried twice, then shared retry block; tokens kept |
-  | refresh `429` | `False`; background loop cleared the tokens and stopped | retried twice (`Retry-After`), then shared retry block; tokens kept |
+  | refresh timeout / `5xx` / `408` / malformed or undecodable `200` | `False`; background loop cleared the tokens, called `"automatic_refresh_failed"` and stopped | retried twice with the same refresh token (a processed first attempt then gets `invalid_grant` → tokens cleared, callback); after that the error is raised, tokens kept, refreshes pause |
+  | refresh connect error | raw `httpx.ConnectError` (background loop retried every 10 s) | same as timeout |
+  | refresh `429` | `False`; background loop cleared the tokens and stopped | same as timeout, honouring `Retry-After` |
   | network operation after `close()` | not checked | `ClientClosedError` |
 
 ### ⚠️ Breaking / behaviour changes
@@ -77,36 +78,25 @@ First release after 0.1.0. Compared with the published 0.1.0 wheel:
   behaviour.
 - A failed `authenticate()` no longer clears existing tokens.
 - Refresh failures are classified (see the table): only a rejected refresh
-  token drops the tokens. A refresh that may have been processed raises
-  `RefreshOutcomeUnknownError` and is never resent automatically (comdirect
-  refresh tokens are single-use); `refresh_token()` resends explicitly.
-  Failures that did not reach the server back off with a retry block shared
-  by all callers and the background loop.
+  token drops the tokens. Transient failures are retried twice with backoff
+  (`Retry-After` honoured) — resending is safe, comdirect answers a reused
+  refresh token with `400 invalid_grant` and locks nothing else (verified
+  live 2026-12-13). Afterwards refreshes pause for all callers and the
+  background loop (in memory, 5-60 s or `Retry-After`, at most 24 h).
 - `logout()` returns `True` only when the server confirms with `200`/`204`
   (a `401` is no confirmation); it raises `TokenStorageError` if the token
   file cannot be deleted (local memory is cleared anyway).
 - After `close()` began, network operations (API calls, `authenticate()`,
   `refresh_token()`, `logout()`) raise `ClientClosedError`; it is also
   checked right before each request is sent.
-- The token file (still version 2) stores the refresh state:
-  `refresh_outcome_unknown` and `refresh_not_before` (UTC). After a restart an
-  unknown outcome is still not resent automatically (the reauth callback gets
-  `"refresh_outcome_unknown"` on the first `async with`/call) and a retry
-  block (at most 24 h; the capped end is written back) still applies. Files
-  without these fields load as before; any value other than `false` (also
-  `null`) counts as unknown. `token_expiry` outside 1970–9000 makes the file
-  corrupt (fresh login), a `token_lifetime` outside 1–86400 s is dropped.
-- **Write-ahead for refreshes**: before the refresh token is sent, the token
-  file is marked "outcome unknown" (`fsync`); afterwards it gets the new
-  tokens, is deleted (rejected) or the mark is withdrawn (not sent). A crash
-  or kill mid-refresh is therefore an unknown outcome after the restart. If
-  the mark cannot be written, nothing is sent: `refresh_token()` raises
-  `TokenStorageError` (instead of returning `False`) and a retry block
-  starts.
-- A refresh that `close()`/`logout()` had to abort on the wire counts as
-  unknown outcome. `logout()` then does not refresh again; it revokes with
-  the access token if it is still valid, otherwise it only clears locally
-  and returns `False` (no revoke request with an expired token).
+- In the token file a `token_expiry` outside 1970–9000 makes the file
+  corrupt (fresh login), a `token_lifetime` outside 1–86400 s is dropped;
+  unknown fields are ignored. Saving it is best effort: a failure is logged
+  and the client keeps working in memory.
+- `close()`/`logout()` wait at most `timeout_seconds` + 1 s for a refresh on
+  the wire, then abort it. `logout()` revokes only with a valid access token
+  (refreshing an expired one first); otherwise it only clears locally and
+  returns `False`.
 - `logout()` cancels running reauth callbacks; a callback scheduled before a
   `logout()` that calls `authenticate()` gets `AuthenticationError` (unless
   it ran that logout itself). A login requested during `logout()` is a new
@@ -115,11 +105,6 @@ First release after 0.1.0. Compared with the published 0.1.0 wheel:
   one, cancelling a caller no longer releases the token file early. A
   `logout()` that already began finishes first, including its refresh and
   revoke.
-- `close()`/`logout()` awaited inside a reauth callback: `close()` does not
-  cancel that callback; if a running `close()`/`logout()` is waiting for the
-  callback, the call returns at once (`logout()` → `False`) instead of
-  deadlocking. A reauth job loaded from the token file is dropped as soon as
-  the tokens change (refresh, login, logout).
 - A refresh answered with `400 invalid_token` drops the tokens like
   `invalid_grant` (`403` still does not).
 - `ParsedRemittance` `repr()` hides the Buchungstext and the references.
@@ -158,8 +143,7 @@ First release after 0.1.0. Compared with the published 0.1.0 wheel:
 - `logout()` — revokes the tokens via `DELETE /oauth/revoke` and deletes
   them locally.
 - Exceptions: `TransportError` (base of `NetworkTimeoutError`),
-  `RateLimitError` (`retry_after`), `RefreshOutcomeUnknownError`,
-  `ClientClosedError`, `ResponseFormatError`, `NotFoundError` (base of
+  `RateLimitError` (`retry_after`), `ClientClosedError`, `ResponseFormatError`, `NotFoundError` (base of
   `AccountNotFoundError`), `TokenStorageLockedError`; every library exception
   carries `status_code` and structured `BusinessMessage`s.
 - Typed dates in brokerage models (timestamps normalized to UTC),
@@ -171,8 +155,8 @@ First release after 0.1.0. Compared with the published 0.1.0 wheel:
 ### Fixed
 
 - The login requests push-TAN explicitly (`x-once-authentication-info:
-  {"typ":"P_TAN_PUSH"}` on the validate call; not yet verified against the
-  live API). Before, comdirect created a challenge of the preferred method
+  {"typ":"P_TAN_PUSH"}` on the first validate call; verified against the
+  live API on 2026-12-13). Before, comdirect created a challenge of the preferred method
   (e.g. photoTAN) that the library could not answer, while it still counted
   towards the lock after five challenges. If another method is returned
   anyway, `AuthenticationError` says to set push-TAN as the preferred method
@@ -191,10 +175,7 @@ First release after 0.1.0. Compared with the published 0.1.0 wheel:
 - Token file writes use a unique `mkstemp` temp file (`0600`), `fsync` and
   `os.replace` — no predictable `.tmp` name that could be pre-created as a
   symlink. Reads cannot block on a FIFO.
-- The directory is `fsync`-ed after the rename; an I/O error there (`EIO`,
-  `ENOSPC`, `EROFS`, ...) fails the save, so a refresh whose write-ahead mark
-  may not be durable is not sent. Only "not supported" (`EINVAL`, `ENOTSUP`,
-  Windows) is skipped.
+- The directory is `fsync`-ed after the rename (best effort).
 - `logout()`/`close()` no longer hang on Python 3.11 when the cancelled
   background loop was woken, or a TAN poll answered, in the same moment:
   `asyncio.wait_for` there loses the cancellation (fixed in 3.12); the
@@ -202,14 +183,15 @@ First release after 0.1.0. Compared with the published 0.1.0 wheel:
 - `401` responses trigger exactly one coordinated refresh and one retry.
 - Concurrent requests share a single refresh; a refresh scheduled for tokens
   that a login replaced meanwhile sends nothing, and its result is never
-  applied to newer tokens.
-- The reauth callback runs exactly once per rejected refresh token or
-  unknown outcome and can no longer delete tokens obtained afterwards.
+  applied to newer tokens. A request whose access token was invalidated by a
+  concurrent refresh (comdirect invalidates all older access tokens) is
+  repeated with the new token without another refresh.
+- The reauth callback runs exactly once per rejected refresh token and can
+  no longer delete tokens obtained afterwards.
 - Concurrent `authenticate()` calls share one login (one TAN).
 - `logout()` is serialized with login and refresh: it awaits a running
   refresh and revokes the newest token, refreshes an expired access token
-  before revoking (unless the last outcome is unknown), never resends an
-  aborted refresh, clears local state even when cancelled, and a login
+  before revoking, clears local state even when cancelled, and a login
   started meanwhile survives it.
 - `close()` awaits a refresh already on the wire (bounded) so the rotated
   token is saved before the file lock is released — also when the caller of
