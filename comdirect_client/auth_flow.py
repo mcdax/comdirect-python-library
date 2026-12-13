@@ -1,42 +1,57 @@
 """The 5-step comdirect authentication flow as a plain async function.
 
 This module knows nothing about ``ComdirectClient``, background tasks or
-token storage. It takes a configured ``httpx.AsyncClient`` plus credentials,
-walks steps 1-5 from ``COMDIRECT_API.md`` and returns the final token set.
+token storage. It takes an :class:`~comdirect_client.http_api.ApiContext`
+plus credentials, walks steps 1-5 from ``COMDIRECT_API.md`` and returns the
+final token set.
 
-The only "smart" part is push-TAN polling: if the TAN type is
-``P_TAN_PUSH``, we poll the URL from ``x-once-authentication-info.link.href``
-every second until the status is ``AUTHENTICATED`` or 60 seconds elapse.
-Other TAN types (``P_TAN``, ``M_TAN``) require user interaction that is not
-supported here — they raise ``AuthenticationError`` with a clear message.
+Only push-TAN (``P_TAN_PUSH``) is supported headlessly: we poll the URL from
+``x-once-authentication-info.link.href`` until the status is
+``AUTHENTICATED`` or the TAN timeout elapses. Other TAN types raise
+``AuthenticationError``. The flow never retries on its own — every retry
+would request a new TAN challenge, and five unanswered challenges lock the
+online banking access (PDF §2.3).
 """
 
 import asyncio
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
-import httpx
-
 from comdirect_client import http_api
-from comdirect_client.exceptions import AuthenticationError, TANTimeoutError
+from comdirect_client._redact import mask
+from comdirect_client.exceptions import (
+    AuthenticationError,
+    RateLimitError,
+    ServerError,
+    TANTimeoutError,
+    TransportError,
+)
 
 logger = logging.getLogger(__name__)
 
 PUSH_TAN = "P_TAN_PUSH"
-# Sensible defaults for push-TAN polling. Override via ComdirectClient
-# constructor kwargs when the user is slow to approve on their phone.
+# Defaults for push-TAN polling. Override via ComdirectClient keyword
+# arguments when the user is slow to approve on their phone.
 DEFAULT_POLL_INTERVAL_SECONDS = 1.0
 DEFAULT_POLL_TIMEOUT_SECONDS = 60
+# Indirections so tests can drive the polling loop with a virtual clock
+# without patching the global time/asyncio modules.
+_monotonic = time.monotonic
+_sleep = asyncio.sleep
+
+# Never let a single poll request take less than this, even right before the
+# deadline — otherwise the last poll is guaranteed to time out.
+_MIN_POLL_REQUEST_TIMEOUT = 1.0
 
 
 @dataclass
 class AuthResult:
-    """Outcome of a successful authentication flow."""
+    """Outcome of a successful authentication flow or token refresh."""
 
-    access_token: str
-    refresh_token: str
+    access_token: str = field(repr=False)
+    refresh_token: str = field(repr=False)
     expires_in: int  # seconds until the access token expires
 
 
@@ -44,60 +59,53 @@ TanStatusCallback = Callable[[str, dict[str, Any]], None]
 
 
 async def perform_authentication(
-    http: httpx.AsyncClient,
-    base_url: str,
+    ctx: http_api.ApiContext,
     *,
     client_id: str,
     client_secret: str,
     username: str,
     password: str,
-    session_id: str,
     tan_status_callback: Optional[TanStatusCallback] = None,
-    tan_timeout_seconds: int = DEFAULT_POLL_TIMEOUT_SECONDS,
+    tan_timeout_seconds: float = DEFAULT_POLL_TIMEOUT_SECONDS,
     tan_poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS,
+    request_timeout_seconds: float = 30.0,
 ) -> AuthResult:
     """Run the full 5-step auth flow and return the banking-scope tokens.
 
     Raises ``AuthenticationError`` for unrecoverable failures (bad
-    credentials, unsupported TAN type, missing challenge headers),
-    ``TANTimeoutError`` if the user does not approve the push-TAN within
-    ``tan_timeout_seconds``, and the usual network exceptions from ``httpx``.
+    credentials, unsupported TAN type, malformed responses),
+    ``TANTimeoutError`` if the push-TAN is not approved within
+    ``tan_timeout_seconds``, ``SessionActivationError`` if step 4b fails and
+    ``TransportError`` / ``RateLimitError`` / ``ServerError`` for transport
+    or server problems outside the polling phase.
     """
+    if tan_timeout_seconds <= 0 or tan_poll_interval_seconds <= 0:
+        raise ValueError("TAN timeout and poll interval must be positive")
 
     # Step 1 — password grant → short-lived TWO_FACTOR token.
     step1 = await http_api.oauth_password(
-        http,
-        base_url,
+        ctx,
         client_id=client_id,
         client_secret=client_secret,
         username=username,
         password=password,
     )
-    initial_access_token = step1["access_token"]
+    initial_access_token = step1.access_token
     logger.debug("Step 1 OK: obtained TWO_FACTOR token")
 
     # Step 2 — fetch session UUID.
-    session_uuid = await http_api.get_session_status(
-        http,
-        base_url,
-        access_token=initial_access_token,
-        session_id=session_id,
-    )
+    session_uuid = await http_api.get_session_uuid(ctx, access_token=initial_access_token)
     logger.debug("Step 2 OK: session UUID retrieved")
 
     # Step 3 — trigger TAN challenge.
     challenge = await http_api.create_tan_challenge(
-        http,
-        base_url,
-        access_token=initial_access_token,
-        session_id=session_id,
-        session_uuid=session_uuid,
+        ctx, access_token=initial_access_token, session_uuid=session_uuid
     )
     tan_type = challenge.get("typ")
     challenge_id = challenge.get("id")
-    if not isinstance(challenge_id, str) or not isinstance(tan_type, str):
+    if not isinstance(challenge_id, str) or not challenge_id or not isinstance(tan_type, str):
         raise AuthenticationError("TAN challenge response missing 'id' or 'typ'")
-    logger.info("Step 3 OK: TAN challenge created (type=%s, id=%s)", tan_type, challenge_id)
+    logger.info("Step 3 OK: TAN challenge created (type=%s, id=%s)", tan_type, mask(challenge_id))
 
     _notify_tan_status(
         tan_status_callback,
@@ -116,31 +124,29 @@ async def perform_authentication(
             f"handles {PUSH_TAN} only. Configure push-TAN in the comdirect "
             f"photoTAN app or extend the client to prompt the user for a TAN."
         )
-    link = challenge.get("link") or {}
-    poll_url = link.get("href") if isinstance(link, dict) else None
-    if not poll_url:
+    link = challenge.get("link")
+    href = link.get("href") if isinstance(link, dict) else None
+    if not isinstance(href, str) or not href:
         raise AuthenticationError(
             "Push-TAN challenge has no polling link — cannot wait for approval"
         )
+    poll_url = http_api.resolve_server_link(ctx.base_url, href)
 
     await _wait_for_push_tan(
-        http,
-        base_url,
+        ctx,
         access_token=initial_access_token,
-        session_id=session_id,
         poll_url=poll_url,
         tan_type=tan_type,
         tan_status_callback=tan_status_callback,
         timeout_seconds=tan_timeout_seconds,
         poll_interval_seconds=tan_poll_interval_seconds,
+        request_timeout_seconds=request_timeout_seconds,
     )
 
     # Step 4b — finalise session activation.
     await http_api.activate_session(
-        http,
-        base_url,
+        ctx,
         access_token=initial_access_token,
-        session_id=session_id,
         session_uuid=session_uuid,
         tan_challenge_id=challenge_id,
     )
@@ -148,83 +154,97 @@ async def perform_authentication(
 
     # Step 5 — exchange for banking-scope token.
     step5 = await http_api.oauth_secondary(
-        http,
-        base_url,
+        ctx,
         client_id=client_id,
         client_secret=client_secret,
         initial_access_token=initial_access_token,
     )
     logger.debug("Step 5 OK: secondary token obtained")
+    assert step5.refresh_token is not None  # enforced by require_refresh_token=True
 
     return AuthResult(
-        access_token=step5["access_token"],
-        refresh_token=step5["refresh_token"],
-        expires_in=int(step5["expires_in"]),
+        access_token=step5.access_token,
+        refresh_token=step5.refresh_token,
+        expires_in=step5.expires_in,
     )
 
 
 async def _wait_for_push_tan(
-    http: httpx.AsyncClient,
-    base_url: str,
+    ctx: http_api.ApiContext,
     *,
     access_token: str,
-    session_id: str,
     poll_url: str,
     tan_type: str,
     tan_status_callback: Optional[TanStatusCallback],
-    timeout_seconds: int,
+    timeout_seconds: float,
     poll_interval_seconds: float,
+    request_timeout_seconds: float,
 ) -> None:
-    """Poll the push-TAN status endpoint until approved or timeout."""
-    logger.info("Waiting for push-TAN approval (timeout: %ds)", timeout_seconds)
+    """Poll the push-TAN status endpoint until approved or timeout.
+
+    Transient problems (transport errors, ``5xx``, ``429``) are retried
+    until the deadline; ``429`` honours ``Retry-After``. Every other non-200
+    answer aborts the flow. Each poll request's HTTP timeout is capped at the
+    remaining TAN time, so a hanging request cannot push us past the deadline.
+    """
+    logger.info("Waiting for push-TAN approval (timeout: %ss)", timeout_seconds)
     _notify_tan_status(
         tan_status_callback,
         "pending",
-        {
-            "tan_type": tan_type,
-            "timeout_seconds": timeout_seconds,
-            "elapsed_seconds": 0,
-        },
+        {"tan_type": tan_type, "timeout_seconds": timeout_seconds, "elapsed_seconds": 0},
     )
 
-    start = time.monotonic()
-    while time.monotonic() - start < timeout_seconds:
-        await asyncio.sleep(poll_interval_seconds)
-        elapsed = int(time.monotonic() - start)
-        status = await http_api.poll_tan_status(
-            http,
-            base_url,
-            access_token=access_token,
-            session_id=session_id,
-            poll_url=poll_url,
-        )
+    start = _monotonic()
+    deadline = start + timeout_seconds
+    last_progress_report = 0
+    delay = poll_interval_seconds
+    while True:
+        remaining = deadline - _monotonic()
+        if remaining <= 0:
+            break
+        await _sleep(min(delay, remaining))
+        delay = poll_interval_seconds
+        remaining = deadline - _monotonic()
+        if remaining <= 0:
+            break
+        request_timeout = max(_MIN_POLL_REQUEST_TIMEOUT, min(request_timeout_seconds, remaining))
+        try:
+            status: Optional[str] = await http_api.poll_tan_status(
+                ctx, access_token=access_token, poll_url=poll_url, timeout=request_timeout
+            )
+        except RateLimitError as e:
+            logger.warning("TAN status poll rate limited; backing off")
+            status = None
+            if e.retry_after is not None:
+                delay = max(poll_interval_seconds, e.retry_after)
+        except (TransportError, ServerError) as e:
+            logger.warning("Transient error while polling TAN status: %s", type(e).__name__)
+            status = None
+
+        elapsed = int(_monotonic() - start)
         if status == "AUTHENTICATED":
             _notify_tan_status(
-                tan_status_callback,
-                "approved",
-                {"tan_type": tan_type, "elapsed_seconds": elapsed},
+                tan_status_callback, "approved", {"tan_type": tan_type, "elapsed_seconds": elapsed}
             )
             return
-        if status is None or status == "PENDING":
-            if elapsed and elapsed % 10 == 0:
-                logger.info("Still waiting for TAN approval (%ds elapsed)", elapsed)
-                _notify_tan_status(
-                    tan_status_callback,
-                    "pending",
-                    {
-                        "tan_type": tan_type,
-                        "timeout_seconds": timeout_seconds,
-                        "elapsed_seconds": elapsed,
-                        "remaining_seconds": timeout_seconds - elapsed,
-                    },
-                )
-            continue
-        raise AuthenticationError(f"Unexpected TAN status: {status}")
+        if status is not None and status != "PENDING":
+            raise AuthenticationError(f"Unexpected TAN status: {status}")
+        if elapsed // 10 > last_progress_report:
+            last_progress_report = elapsed // 10
+            logger.info("Still waiting for TAN approval (%ds elapsed)", elapsed)
+            _notify_tan_status(
+                tan_status_callback,
+                "pending",
+                {
+                    "tan_type": tan_type,
+                    "timeout_seconds": timeout_seconds,
+                    "elapsed_seconds": elapsed,
+                    "remaining_seconds": max(0, int(timeout_seconds - elapsed)),
+                },
+            )
 
     _notify_tan_status(
-        tan_status_callback,
-        "timeout",
-        {"tan_type": tan_type, "timeout_seconds": timeout_seconds},
+        tan_status_callback, "timeout", {"tan_type": tan_type, "timeout_seconds": timeout_seconds}
     )
     raise TANTimeoutError(f"TAN approval timed out after {timeout_seconds} seconds")
 
@@ -240,4 +260,4 @@ def _notify_tan_status(
     try:
         callback(status, data)
     except Exception as e:  # noqa: BLE001 — don't let user code break auth
-        logger.error("Error in TAN status callback: %s", e)
+        logger.error("Error in TAN status callback: %s", type(e).__name__)

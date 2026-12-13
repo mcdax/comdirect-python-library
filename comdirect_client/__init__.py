@@ -1,27 +1,33 @@
 """Async Python client for the comdirect banking API.
 
-The public surface is intentionally narrow: instantiate ``ComdirectClient``,
-authenticate once (triggers push-TAN), then call ``get_account_balances`` or
-``get_transactions``. See the module docstring on ``ComdirectClient`` for the
+Instantiate :class:`ComdirectClient`, authenticate once (push-TAN), then call
+the read endpoints: ``get_account_balances``, ``get_transactions``,
+``fetch_all_booked_transactions``, the brokerage methods (``get_depots``,
+``get_depot_positions``, ...), ``get_documents`` and ``get_all_balances``.
+See the module docstring of :mod:`comdirect_client.client` for the
 recommended lifecycle.
-
-Brokerage, messages and reports endpoints are also available for read
-access — see ``ComdirectClient.get_depots``, ``get_depot_positions``,
-``get_documents`` and ``get_all_balances``.
 """
 
-__version__ = "0.3.0"
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _dist_version
 
 from comdirect_client.client import ComdirectClient
 from comdirect_client.exceptions import (
     AccountNotFoundError,
     AuthenticationError,
+    BusinessMessage,
     ComdirectAPIError,
     NetworkTimeoutError,
+    NotFoundError,
+    RateLimitError,
+    ResponseFormatError,
     ServerError,
     SessionActivationError,
     TANTimeoutError,
     TokenExpiredError,
+    TokenStorageError,
+    TokenStorageLockedError,
+    TransportError,
     ValidationError,
 )
 from comdirect_client.models import (
@@ -43,10 +49,18 @@ from comdirect_client.models_brokerage import (
 )
 from comdirect_client.models_messages import Document, DocumentMetadata
 from comdirect_client.models_reports import ProductBalance
-from comdirect_client.remittance import ParsedRemittance, parse as parse_remittance_info
-from comdirect_client.token_storage import TokenPersistence, TokenStorageError
+from comdirect_client.remittance import ParsedRemittance
+from comdirect_client.remittance import parse as parse_remittance_info
+from comdirect_client.token_storage import TokenPersistence
+
+try:
+    # Single source of truth is pyproject.toml.
+    __version__ = _dist_version("comdirect-client")
+except PackageNotFoundError:  # pragma: no cover - running from a source tree
+    __version__ = "0.0.0+unknown"
 
 __all__ = [
+    "__version__",
     # Client
     "ComdirectClient",
     # Exceptions
@@ -55,13 +69,19 @@ __all__ = [
     "TANTimeoutError",
     "SessionActivationError",
     "TokenExpiredError",
+    "TransportError",
     "NetworkTimeoutError",
+    "RateLimitError",
+    "ResponseFormatError",
+    "NotFoundError",
     "AccountNotFoundError",
     "ValidationError",
     "ServerError",
+    "BusinessMessage",
     # Token persistence
     "TokenPersistence",
     "TokenStorageError",
+    "TokenStorageLockedError",
     # Banking models
     "AccountBalance",
     "Account",

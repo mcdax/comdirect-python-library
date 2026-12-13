@@ -1,0 +1,90 @@
+"""Token persistence through ComdirectClient: restart, rotation, binding, lock."""
+
+import json
+import os
+from pathlib import Path
+
+import pytest
+from conftest import FakeComdirect, login
+
+from comdirect_client import TokenStorageError, TokenStorageLockedError
+
+
+@pytest.fixture
+def path(tmp_path: Path) -> Path:
+    return tmp_path / "tokens.json"
+
+
+async def test_two_clients_cannot_share_a_token_file(make_client, path: Path) -> None:
+    first = make_client(token_storage_path=str(path))
+    with pytest.raises(TokenStorageLockedError):
+        make_client(token_storage_path=str(path))
+    await first.close()
+    make_client(token_storage_path=str(path))
+
+
+# ---------------------------------------------------------------------------
+# Client integration: restart / restore / rotation
+# ---------------------------------------------------------------------------
+
+
+async def test_restart_restores_tokens_without_new_login(
+    fake: FakeComdirect, make_client, path: Path
+) -> None:
+    first = make_client(token_storage_path=str(path))
+    await login(first)
+    await first.close()
+
+    second = make_client(token_storage_path=str(path))
+    assert second.is_authenticated()
+    balances = await second.get_account_balances()
+    assert len(balances) == 1
+    assert fake.count("POST", "/oauth/token", grant="password") == 1
+
+
+async def test_refresh_rotation_is_persisted(fake: FakeComdirect, make_client, path: Path) -> None:
+    client = make_client(token_storage_path=str(path))
+    await login(client)
+    assert await client.refresh_token()
+    stored = json.loads(path.read_text())
+    assert stored["refresh_token"] == client._refresh_token
+    assert stored["refresh_token"] in fake.refresh_tokens
+
+
+async def test_restored_tokens_with_other_username_are_ignored(
+    fake: FakeComdirect, make_client, path: Path
+) -> None:
+    first = make_client(token_storage_path=str(path))
+    await login(first)
+    await first.close()
+    other = make_client(token_storage_path=str(path), username="87654321")
+    assert not other.is_authenticated()
+
+
+async def test_rejected_refresh_clears_file(fake: FakeComdirect, make_client, path: Path) -> None:
+    client = make_client(token_storage_path=str(path))
+    await login(client)
+    fake.refresh_tokens.clear()
+    assert await client.refresh_token() is False
+    assert not path.exists()
+
+
+async def test_corrupt_file_does_not_crash_client(make_client, path: Path, caplog) -> None:
+    path.write_text("{ broken")
+    os.chmod(path, 0o600)
+    client = make_client(token_storage_path=str(path))
+    assert not client.is_authenticated()
+    assert "Failed to restore tokens" in caplog.text
+
+
+async def test_save_failure_is_logged_not_raised(
+    fake: FakeComdirect, make_client, path: Path, monkeypatch, caplog
+) -> None:
+    client = make_client(token_storage_path=str(path))
+
+    def boom(*args: object, **kwargs: object) -> None:
+        raise TokenStorageError("disk full")
+
+    monkeypatch.setattr(client._token_storage, "save_tokens", boom)
+    await login(client)
+    assert "Failed to save tokens" in caplog.text

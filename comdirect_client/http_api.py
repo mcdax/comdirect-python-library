@@ -1,660 +1,777 @@
-"""Low-level HTTP wrappers for each comdirect API endpoint we use.
+"""Low-level HTTP layer for the comdirect REST API.
 
-Each function in this module does exactly one HTTP call. They take an
-``httpx.AsyncClient``, a base URL, an access token, a session id and the
-endpoint-specific arguments. They return the parsed JSON body (or a tuple
-with additional data like response headers where needed) and raise the
-appropriate ``ComdirectAPIError`` subclass on HTTP errors.
+Everything that touches the wire goes through :func:`send`, which maps
+transport failures to library exceptions. Responses are checked against an
+explicit set of expected status codes (:func:`raise_for_status`) and parsed
+with shape validation (:func:`parse_json`, :func:`values_and_paging`), so a
+redirect, an HTML error page or a JSON error body never leaks through as a
+"successful" result.
 
-These functions are deliberately stateless: they do not know about token
-refresh, background tasks or storage. That logic lives in
-:mod:`comdirect_client.client`. Keeping the HTTP layer dumb makes it trivial
-to mock and reason about.
+This module is stateless apart from the small :class:`ApiContext` value that
+bundles the HTTP client, the validated base URL and the per-session request
+id generator. Token refresh, retries after ``401`` and background tasks live
+in :mod:`comdirect_client.client`.
 """
 
+import email.utils
 import json
 import logging
-import time
-from typing import Any, Optional
+import secrets
+import threading
+import urllib.parse
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Optional, Union
 
 import httpx
 
 from comdirect_client.exceptions import (
-    AccountNotFoundError,
     AuthenticationError,
+    BusinessMessage,
+    ComdirectAPIError,
     NetworkTimeoutError,
+    NotFoundError,
+    RateLimitError,
+    ResponseFormatError,
     ServerError,
     SessionActivationError,
+    TokenExpiredError,
+    TransportError,
     ValidationError,
 )
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_BASE_URL = "https://api.comdirect.de"
+
+_DEFAULT_PORTS = {"https": 443, "http": 80}
+
 
 # ---------------------------------------------------------------------------
-# Request-info header helpers
+# Base URL / link validation
 # ---------------------------------------------------------------------------
 
 
-def make_request_id() -> str:
-    """Return a 9-digit request id (last 9 digits of the current millis).
+def normalize_base_url(base_url: str, *, allow_insecure_http: bool = False) -> str:
+    """Validate ``base_url`` and return it without a trailing slash.
 
-    Comdirect requires exactly 9 digits. Uniqueness is not strictly
-    required by the server — the header is used for idempotency and
-    correlation on comdirect's side.
+    Only ``https`` is accepted unless ``allow_insecure_http=True`` (meant for
+    local test servers). User info, query strings and fragments are rejected
+    because they would silently be dropped or leak credentials.
     """
-    return str(int(time.time() * 1000))[-9:]
+    if not isinstance(base_url, str) or not base_url.strip():
+        raise ValueError("base_url must be a non-empty string")
+    parts = urllib.parse.urlsplit(base_url.strip())
+    scheme = parts.scheme.lower()
+    if scheme == "http":
+        if not allow_insecure_http:
+            raise ValueError(
+                "base_url must use https; pass allow_insecure_http=True only for local tests"
+            )
+    elif scheme != "https":
+        raise ValueError(f"base_url must use https, got scheme {parts.scheme!r}")
+    if not parts.hostname:
+        raise ValueError("base_url has no host")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("base_url must not contain user info")
+    if parts.query or parts.fragment:
+        raise ValueError("base_url must not contain a query string or fragment")
+    try:
+        port = parts.port
+    except ValueError as e:
+        raise ValueError(f"base_url has an invalid port: {e}") from e
+    host = parts.hostname.lower()
+    if ":" in host:  # IPv6 literal
+        host = f"[{host}]"
+    netloc = host if port in (None, _DEFAULT_PORTS[scheme]) else f"{host}:{port}"
+    path = parts.path.rstrip("/")
+    return f"{scheme}://{netloc}{path}"
 
 
-def request_info_header(session_id: str) -> str:
-    """Build the ``x-http-request-info`` header value.
+def api_origin(base_url: str) -> str:
+    """Return ``scheme://host[:port]`` of an already-normalized base URL."""
+    parts = urllib.parse.urlsplit(base_url)
+    return f"{parts.scheme}://{parts.netloc}"
 
-    Keeps the same ``sessionId`` for the lifetime of the client; only the
-    ``requestId`` changes per call.
+
+def build_url(base_url: str, path: str) -> str:
+    """Join ``base_url`` and an absolute path (``/api/...``)."""
+    if not path.startswith("/") or path.startswith("//"):
+        raise ValueError(f"API path must start with a single '/': {path!r}")
+    return f"{base_url}{path}"
+
+
+def resolve_server_link(base_url: str, href: str) -> str:
+    """Turn a server-supplied link (e.g. the push-TAN polling ``href``) into a URL.
+
+    Accepts a path relative to the API origin (``/api/session/...``) or an
+    absolute URL on the *same origin* as ``base_url``. Anything else (other
+    hosts, scheme changes, protocol-relative ``//host`` links) is rejected so
+    a manipulated response cannot redirect our bearer token elsewhere.
     """
-    return json.dumps(
-        {
-            "clientRequestId": {
-                "sessionId": session_id,
-                "requestId": make_request_id(),
+    if not isinstance(href, str) or not href:
+        raise AuthenticationError("Server link is empty")
+    parts = urllib.parse.urlsplit(href)
+    if parts.scheme or parts.netloc:
+        try:
+            candidate = normalize_base_url(
+                urllib.parse.urlunsplit((parts.scheme, parts.netloc, "", "", "")),
+                allow_insecure_http=True,
+            )
+        except ValueError as e:
+            raise AuthenticationError("Server link is not a valid URL") from e
+        if candidate != api_origin(base_url):
+            raise AuthenticationError("Server link points to a different origin; refusing")
+        path = parts.path
+    else:
+        path = parts.path
+        if not path.startswith("/") or path.startswith("//"):
+            raise AuthenticationError("Server link must be an absolute path")
+    if ".." in path.split("/"):
+        raise AuthenticationError("Server link contains path traversal")
+    query = f"?{parts.query}" if parts.query else ""
+    return f"{api_origin(base_url)}{path}{query}"
+
+
+def quote_segment(value: str) -> str:
+    """Percent-encode a single path segment (IDs may not contain ``/``)."""
+    if not isinstance(value, str) or not value:
+        raise ValueError("ID path segment must be a non-empty string")
+    quoted = urllib.parse.quote(value, safe="")
+    if quoted in (".", ".."):
+        raise ValueError("ID path segment must not be '.' or '..'")
+    return quoted
+
+
+# ---------------------------------------------------------------------------
+# Request-info header
+# ---------------------------------------------------------------------------
+
+
+class RequestIdGenerator:
+    """Hands out 9-digit request ids that are unique within one session.
+
+    The PDF (§1.2.2) requires a 9-digit unsigned number that makes each
+    request unique within the session. A random start plus a monotonically
+    increasing counter guarantees that for 900 million requests, unlike the
+    old "last 9 digits of the millisecond clock" scheme, which collided for
+    requests started within the same millisecond.
+    """
+
+    _LOW = 100_000_000
+    _SPAN = 900_000_000
+
+    def __init__(self, start: Optional[int] = None) -> None:
+        self._offset = secrets.randbelow(self._SPAN) if start is None else start % self._SPAN
+        self._lock = threading.Lock()
+
+    def next(self) -> str:
+        with self._lock:
+            value = self._LOW + self._offset
+            self._offset = (self._offset + 1) % self._SPAN
+        return str(value)
+
+
+@dataclass
+class ApiContext:
+    """Everything a request needs besides the endpoint-specific arguments."""
+
+    http: httpx.AsyncClient
+    base_url: str
+    session_id: str
+    request_ids: RequestIdGenerator = field(default_factory=RequestIdGenerator)
+
+    def request_info_header(self) -> str:
+        return json.dumps(
+            {
+                "clientRequestId": {
+                    "sessionId": self.session_id,
+                    "requestId": self.request_ids.next(),
+                }
             }
+        )
+
+    def bearer_headers(self, access_token: str, accept: str = "application/json") -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {access_token}",
+            "Accept": accept,
+            "x-http-request-info": self.request_info_header(),
         }
+
+
+# ---------------------------------------------------------------------------
+# Sending and response checking
+# ---------------------------------------------------------------------------
+
+TimeoutArg = Union[float, None]
+
+
+async def send(
+    ctx: ApiContext,
+    method: str,
+    url: str,
+    *,
+    what: str,
+    headers: dict[str, str],
+    params: Optional[dict[str, str]] = None,
+    data: Optional[dict[str, str]] = None,
+    json_body: Optional[Any] = None,
+    timeout: TimeoutArg = None,
+) -> httpx.Response:
+    """Send one request and map transport failures to library exceptions.
+
+    Exception messages deliberately contain only the operation name and the
+    httpx exception class — never the URL (account ids) or the body.
+    """
+    # Never follow redirects: a 3xx is not a success, and following it could
+    # carry the bearer token to another location.
+    kwargs: dict[str, Any] = {"headers": headers, "follow_redirects": False}
+    if params:
+        kwargs["params"] = params
+    if data is not None:
+        kwargs["data"] = data
+    if json_body is not None:
+        kwargs["json"] = json_body
+    if timeout is not None:
+        kwargs["timeout"] = timeout
+    try:
+        return await ctx.http.request(method, url, **kwargs)
+    except httpx.TimeoutException as e:
+        sent = not isinstance(e, (httpx.ConnectTimeout, httpx.PoolTimeout))
+        raise NetworkTimeoutError(
+            f"{what} timed out ({type(e).__name__})", request_sent=sent
+        ) from e
+    except httpx.TransportError as e:
+        sent = not isinstance(e, httpx.ConnectError)
+        raise TransportError(f"{what} failed ({type(e).__name__})", request_sent=sent) from e
+
+
+def parse_business_messages(response: httpx.Response) -> list[BusinessMessage]:
+    """Extract BusinessMessages from ``x-http-response-info`` and the body.
+
+    Malformed data is ignored; this must never raise.
+    """
+    raw_messages: list[Any] = []
+    header = response.headers.get("x-http-response-info")
+    if header:
+        for candidate in (header, urllib.parse.unquote(header)):
+            try:
+                parsed = json.loads(candidate)
+            except ValueError:
+                continue
+            if isinstance(parsed, dict) and isinstance(parsed.get("messages"), list):
+                raw_messages.extend(parsed["messages"])
+            break
+    if not raw_messages and "json" in response.headers.get("content-type", "").lower():
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        if isinstance(body, dict) and isinstance(body.get("messages"), list):
+            raw_messages.extend(body["messages"])
+    result = []
+    for item in raw_messages:
+        msg = BusinessMessage.from_dict(item)
+        if msg is not None:
+            result.append(msg)
+    return result
+
+
+def parse_retry_after(value: Optional[str], *, now: Optional[datetime] = None) -> Optional[float]:
+    """Parse a ``Retry-After`` header (delta seconds or HTTP date)."""
+    if not value:
+        return None
+    value = value.strip()
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            when = email.utils.parsedate_to_datetime(value)
+        except (TypeError, ValueError, IndexError):
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        seconds = (when - (now or datetime.now(timezone.utc))).total_seconds()
+    if seconds != seconds:  # NaN
+        return None
+    return max(0.0, seconds)
+
+
+def raise_for_status(
+    response: httpx.Response,
+    *,
+    expected: frozenset[int],
+    what: str,
+    not_found: type[ComdirectAPIError] = NotFoundError,
+    client_error: type[ComdirectAPIError] = ValidationError,
+) -> None:
+    """Raise a typed exception unless ``response.status_code`` is expected.
+
+    * ``401`` → :class:`TokenExpiredError` (the client refreshes and retries)
+    * ``404`` → ``not_found``
+    * ``429`` → :class:`RateLimitError` with ``retry_after``
+    * other ``4xx`` → ``client_error`` (``ValidationError`` by default)
+    * ``5xx`` → :class:`ServerError`
+    * anything else (``1xx``, unexpected ``2xx``, ``3xx``) →
+      :class:`ResponseFormatError` — a redirect is never a success.
+    """
+    status = response.status_code
+    if status in expected:
+        return
+    messages = parse_business_messages(response)
+    if status == 401:
+        raise TokenExpiredError(f"{what}: unauthorized (401)", status_code=401, messages=messages)
+    if status == 404:
+        raise not_found(f"{what}: not found (404)", status_code=404, messages=messages)
+    if status == 429:
+        raise RateLimitError(
+            f"{what}: rate limited (429)",
+            retry_after=parse_retry_after(response.headers.get("retry-after")),
+            messages=messages,
+        )
+    if status >= 500:
+        raise ServerError(
+            f"API server returned {status} for {what}", status_code=status, messages=messages
+        )
+    if status == 422:
+        raise client_error(
+            f"Invalid request parameters for {what} (422)", status_code=status, messages=messages
+        )
+    if 400 <= status < 500:
+        raise client_error(
+            f"Unexpected {status} response for {what}", status_code=status, messages=messages
+        )
+    raise ResponseFormatError(
+        f"Unexpected HTTP status {status} for {what}", status_code=status, messages=messages
     )
 
 
-def _bearer_headers(access_token: str, session_id: str) -> dict[str, str]:
-    """Standard auth headers for every authenticated API call."""
-    return {
-        "Authorization": f"Bearer {access_token}",
-        "Accept": "application/json",
-        "x-http-request-info": request_info_header(session_id),
-    }
+def parse_json(response: httpx.Response, *, what: str) -> Any:
+    """Return the decoded JSON body or raise :class:`ResponseFormatError`."""
+    content_type = response.headers.get("content-type", "")
+    if content_type and "json" not in content_type.lower():
+        raise ResponseFormatError(
+            f"{what}: expected a JSON response, got content type {content_type.split(';')[0]!r}",
+            status_code=response.status_code,
+        )
+    try:
+        return response.json()
+    except ValueError as e:
+        raise ResponseFormatError(
+            f"{what}: response body is not valid JSON", status_code=response.status_code
+        ) from e
+
+
+def values_and_paging(data: Any, *, what: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Validate a ``{"paging": {...}, "values": [...]}`` list response."""
+    if not isinstance(data, dict):
+        raise ResponseFormatError(f"{what}: expected a JSON object")
+    values = data.get("values")
+    if not isinstance(values, list) or not all(isinstance(v, dict) for v in values):
+        raise ResponseFormatError(f"{what}: 'values' is missing or not a list of objects")
+    paging = data.get("paging")
+    return values, paging if isinstance(paging, dict) else {}
+
+
+def require_object(data: Any, *, what: str) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        raise ResponseFormatError(f"{what}: expected a JSON object")
+    return data
 
 
 # ---------------------------------------------------------------------------
 # OAuth2 token endpoint
 # ---------------------------------------------------------------------------
 
+_FORM_HEADERS = {
+    "Accept": "application/json",
+    "Content-Type": "application/x-www-form-urlencoded",
+}
+_OK = frozenset({200})
+
+
+@dataclass
+class TokenResponse:
+    """Validated subset of an OAuth2 token response."""
+
+    access_token: str = field(repr=False)
+    refresh_token: Optional[str] = field(repr=False)
+    expires_in: int
+    scope: Optional[str] = None
+
+
+def parse_token_response(
+    response: httpx.Response,
+    *,
+    what: str,
+    require_refresh_token: bool,
+    error: type[ComdirectAPIError] = AuthenticationError,
+) -> TokenResponse:
+    """Validate a ``200`` token response: bearer type, non-empty tokens,
+    positive ``expires_in``. Raises ``error`` on any violation."""
+    try:
+        data = parse_json(response, what=what)
+    except ResponseFormatError as e:
+        raise error(str(e), status_code=response.status_code) from e
+    if not isinstance(data, dict):
+        raise error(f"{what}: token response is not a JSON object")
+    token_type = data.get("token_type")
+    if not isinstance(token_type, str) or token_type.lower() != "bearer":
+        raise error(f"{what}: unexpected token_type {token_type!r}")
+    access_token = data.get("access_token")
+    if not isinstance(access_token, str) or not access_token.strip():
+        raise error(f"{what}: access_token missing or empty")
+    refresh_token = data.get("refresh_token")
+    if refresh_token is not None and (
+        not isinstance(refresh_token, str) or not refresh_token.strip()
+    ):
+        raise error(f"{what}: refresh_token is empty or not a string")
+    if require_refresh_token and refresh_token is None:
+        raise error(f"{what}: refresh_token missing")
+    raw_expires = data.get("expires_in")
+    try:
+        if isinstance(raw_expires, bool):
+            raise TypeError
+        expires_in = int(raw_expires)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        raise error(f"{what}: expires_in missing or not a number") from None
+    if expires_in <= 0:
+        raise error(f"{what}: expires_in must be positive")
+    scope = data.get("scope")
+    return TokenResponse(
+        access_token=access_token,
+        refresh_token=refresh_token,
+        expires_in=expires_in,
+        scope=scope if isinstance(scope, str) else None,
+    )
+
+
+def _oauth_error_code(response: httpx.Response) -> Optional[str]:
+    try:
+        data = response.json()
+    except ValueError:
+        return None
+    code = data.get("error") if isinstance(data, dict) else None
+    return code if isinstance(code, str) and code.isascii() and len(code) <= 64 else None
+
+
+def _raise_for_auth_status(
+    response: httpx.Response,
+    *,
+    what: str,
+    error: type[ComdirectAPIError],
+    expected: frozenset[int] = _OK,
+) -> None:
+    """Auth-flow variant of :func:`raise_for_status`: 4xx → ``error``,
+    429 → RateLimitError, 5xx → ServerError, 3xx/unexpected → ``error``."""
+    status = response.status_code
+    if status in expected:
+        return
+    if status == 429 or status >= 500:
+        raise_for_status(response, expected=expected, what=what)
+    code = _oauth_error_code(response)
+    detail = f" ({code})" if code else ""
+    raise error(
+        f"{what} failed with HTTP {status}{detail}",
+        status_code=status,
+        messages=parse_business_messages(response),
+    )
+
 
 async def oauth_password(
-    http: httpx.AsyncClient,
-    base_url: str,
+    ctx: ApiContext,
     *,
     client_id: str,
     client_secret: str,
     username: str,
     password: str,
-) -> dict[str, Any]:
-    """Step 1: OAuth2 Resource Owner Password Credentials.
-
-    Returns the full token response dict with ``access_token``, ``expires_in``
-    and friends. Scope is ``TWO_FACTOR`` on success.
-    """
-    try:
-        response = await http.post(
-            f"{base_url}/oauth/token",
-            headers={
-                "Accept": "application/json",
-                "Content-Type": "application/x-www-form-urlencoded",
-            },
-            data={
-                "client_id": client_id,
-                "client_secret": client_secret,
-                "grant_type": "password",
-                "username": username,
-                "password": password,
-            },
+) -> TokenResponse:
+    """Step 1: Resource Owner Password Credentials grant → ``TWO_FACTOR`` token."""
+    what = "OAuth password grant"
+    response = await send(
+        ctx,
+        "POST",
+        build_url(ctx.base_url, "/oauth/token"),
+        what=what,
+        headers=dict(_FORM_HEADERS),
+        data={
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "grant_type": "password",
+            "username": username,
+            "password": password,
+        },
+    )
+    if response.status_code in (400, 401):
+        code = _oauth_error_code(response)
+        raise AuthenticationError(
+            "Invalid credentials" + (f" ({code})" if code else ""),
+            status_code=response.status_code,
         )
-    except httpx.TimeoutException as e:
-        raise NetworkTimeoutError("Authentication request timed out") from e
-
-    if response.status_code == 401:
-        raise AuthenticationError("Invalid credentials")
-    if response.status_code >= 400:
-        raise AuthenticationError(f"OAuth password flow failed: {response.status_code}")
-    return response.json()  # type: ignore[no-any-return]
+    _raise_for_auth_status(response, what=what, error=AuthenticationError)
+    return parse_token_response(response, what=what, require_refresh_token=False)
 
 
 async def oauth_secondary(
-    http: httpx.AsyncClient,
-    base_url: str,
+    ctx: ApiContext,
     *,
     client_id: str,
     client_secret: str,
     initial_access_token: str,
-) -> dict[str, Any]:
-    """Step 5: Exchange a TAN-activated token for one with banking scope."""
-    try:
-        response = await http.post(
-            f"{base_url}/oauth/token",
-            headers={
-                "Accept": "application/json",
-                "Content-Type": "application/x-www-form-urlencoded",
-            },
-            data={
-                "client_id": client_id,
-                "client_secret": client_secret,
-                "grant_type": "cd_secondary",
-                "token": initial_access_token,
-            },
-        )
-    except httpx.TimeoutException as e:
-        raise NetworkTimeoutError("Secondary token exchange timed out") from e
-
-    if response.status_code >= 400:
-        raise AuthenticationError(f"Secondary token exchange failed: {response.status_code}")
-    return response.json()  # type: ignore[no-any-return]
+) -> TokenResponse:
+    """Step 5: exchange the TAN-activated token for one with banking scope."""
+    what = "Secondary token exchange"
+    response = await send(
+        ctx,
+        "POST",
+        build_url(ctx.base_url, "/oauth/token"),
+        what=what,
+        headers=dict(_FORM_HEADERS),
+        data={
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "grant_type": "cd_secondary",
+            "token": initial_access_token,
+        },
+    )
+    _raise_for_auth_status(response, what=what, error=AuthenticationError)
+    return parse_token_response(response, what=what, require_refresh_token=True)
 
 
 async def oauth_refresh(
-    http: httpx.AsyncClient,
-    base_url: str,
+    ctx: ApiContext,
     *,
     client_id: str,
     client_secret: str,
     refresh_token: str,
-) -> Optional[dict[str, Any]]:
-    """Step 6: Refresh the access + refresh tokens.
+) -> TokenResponse:
+    """Step 6: refresh the access + refresh tokens.
 
-    Returns the new token dict on success, or ``None`` on any HTTP error —
-    the caller decides whether to reauth from scratch.
+    Raises :class:`TokenExpiredError` when the server rejects the refresh
+    token (``400``/``401``, e.g. ``invalid_grant``) — a permanent failure that
+    requires a new login. Transient failures surface as
+    :class:`TransportError` / :class:`NetworkTimeoutError`,
+    :class:`RateLimitError` or :class:`ServerError`; malformed ``200``
+    responses as :class:`ResponseFormatError`.
     """
-    try:
-        response = await http.post(
-            f"{base_url}/oauth/token",
-            headers={
-                "Accept": "application/json",
-                "Content-Type": "application/x-www-form-urlencoded",
-            },
-            data={
-                "client_id": client_id,
-                "client_secret": client_secret,
-                "grant_type": "refresh_token",
-                "refresh_token": refresh_token,
-            },
+    what = "Token refresh"
+    response = await send(
+        ctx,
+        "POST",
+        build_url(ctx.base_url, "/oauth/token"),
+        what=what,
+        headers=dict(_FORM_HEADERS),
+        data={
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+        },
+    )
+    if response.status_code in (400, 401):
+        code = _oauth_error_code(response)
+        raise TokenExpiredError(
+            f"Refresh token rejected (HTTP {response.status_code}"
+            + (f", {code})" if code else ")"),
+            status_code=response.status_code,
         )
-    except httpx.TimeoutException:
-        logger.error("Network timeout during token refresh")
-        return None
+    raise_for_status(response, expected=_OK, what=what, client_error=TokenExpiredError)
+    return parse_token_response(
+        response, what=what, require_refresh_token=True, error=ResponseFormatError
+    )
 
-    if response.status_code >= 400:
-        logger.warning("Token refresh failed with status %d", response.status_code)
-        return None
-    return response.json()  # type: ignore[no-any-return]
+
+async def oauth_revoke(ctx: ApiContext, *, access_token: str) -> None:
+    """``DELETE /oauth/revoke`` (PDF §3.1.2) — invalidates access token,
+    refresh token and session-TAN. Expects ``204``; ``200`` is tolerated.
+
+    The PDF example sends only ``Accept``, ``Content-Type`` and
+    ``Authorization`` (no ``x-http-request-info``), like the other
+    ``/oauth`` calls; we follow it. Not verified against production (see
+    COMDIRECT_API.md, Step 7).
+    """
+    what = "Token revoke"
+    response = await send(
+        ctx,
+        "DELETE",
+        build_url(ctx.base_url, "/oauth/revoke"),
+        what=what,
+        headers={**_FORM_HEADERS, "Authorization": f"Bearer {access_token}"},
+    )
+    raise_for_status(response, expected=frozenset({200, 204}), what=what)
 
 
 # ---------------------------------------------------------------------------
 # Session / TAN endpoints
 # ---------------------------------------------------------------------------
 
+_SESSIONS_PATH = "/api/session/clients/user/v1/sessions"
 
-async def get_session_status(
-    http: httpx.AsyncClient,
-    base_url: str,
-    *,
-    access_token: str,
-    session_id: str,
-) -> str:
-    """Step 2: Return the session UUID (``identifier`` field)."""
+
+async def get_session_uuid(ctx: ApiContext, *, access_token: str) -> str:
+    """Step 2: return the session ``identifier``."""
+    what = "Session status request"
+    response = await send(
+        ctx,
+        "GET",
+        build_url(ctx.base_url, _SESSIONS_PATH),
+        what=what,
+        headers=ctx.bearer_headers(access_token),
+    )
+    _raise_for_auth_status(response, what=what, error=AuthenticationError)
     try:
-        response = await http.get(
-            f"{base_url}/api/session/clients/user/v1/sessions",
-            headers=_bearer_headers(access_token, session_id),
-        )
-    except httpx.TimeoutException as e:
-        raise NetworkTimeoutError("Session status request timed out") from e
-
-    if response.status_code >= 400:
-        raise AuthenticationError(f"Session status request failed: {response.status_code}")
-    data = response.json()
-    if not isinstance(data, list) or not data:
+        data = parse_json(response, what=what)
+    except ResponseFormatError as e:
+        raise AuthenticationError(str(e)) from e
+    if not isinstance(data, list) or not data or not isinstance(data[0], dict):
         raise AuthenticationError("No session data returned")
-    return str(data[0]["identifier"])
+    identifier = data[0].get("identifier")
+    if not isinstance(identifier, str) or not identifier:
+        raise AuthenticationError("Session response has no identifier")
+    return identifier
 
 
 async def create_tan_challenge(
-    http: httpx.AsyncClient,
-    base_url: str,
-    *,
-    access_token: str,
-    session_id: str,
-    session_uuid: str,
+    ctx: ApiContext, *, access_token: str, session_uuid: str
 ) -> dict[str, Any]:
-    """Step 3: Trigger a TAN challenge.
+    """Step 3: trigger a TAN challenge and return the parsed
+    ``x-once-authentication-info`` header (``id``, ``typ``, ``link`` ...).
 
-    Returns the parsed ``x-once-authentication-info`` header dict which
-    contains ``id``, ``typ``, optional ``link.href`` (for push-TAN
-    polling), optional ``challenge`` (Base64 PNG for photo-TAN), and
-    ``availableTypes``.
+    Swagger documents ``200``; COMDIRECT_API.md observed ``201`` — both accepted.
     """
-    try:
-        response = await http.post(
-            f"{base_url}/api/session/clients/user/v1/sessions/{session_uuid}/validate",
-            headers={
-                **_bearer_headers(access_token, session_id),
-                "Content-Type": "application/json",
-            },
-            json={
-                "identifier": session_uuid,
-                "sessionTanActive": True,
-                "activated2FA": True,
-            },
-        )
-    except httpx.TimeoutException as e:
-        raise NetworkTimeoutError("TAN challenge request timed out") from e
-
-    if response.status_code >= 400:
-        raise AuthenticationError(f"TAN challenge creation failed: {response.status_code}")
-
+    what = "TAN challenge request"
+    response = await send(
+        ctx,
+        "POST",
+        build_url(ctx.base_url, f"{_SESSIONS_PATH}/{quote_segment(session_uuid)}/validate"),
+        what=what,
+        headers={**ctx.bearer_headers(access_token), "Content-Type": "application/json"},
+        json_body={"identifier": session_uuid, "sessionTanActive": True, "activated2FA": True},
+    )
+    _raise_for_auth_status(
+        response, what=what, error=AuthenticationError, expected=frozenset({200, 201})
+    )
     header = response.headers.get("x-once-authentication-info")
     if not header:
         raise AuthenticationError("Missing x-once-authentication-info header")
-    return json.loads(header)  # type: ignore[no-any-return]
+    try:
+        info = json.loads(header)
+    except ValueError as e:
+        raise AuthenticationError("x-once-authentication-info header is not valid JSON") from e
+    if not isinstance(info, dict):
+        raise AuthenticationError("x-once-authentication-info header is not a JSON object")
+    return info
 
 
 async def poll_tan_status(
-    http: httpx.AsyncClient,
-    base_url: str,
+    ctx: ApiContext,
     *,
     access_token: str,
-    session_id: str,
     poll_url: str,
-) -> Optional[str]:
-    """Poll the push-TAN status endpoint once.
+    timeout: TimeoutArg = None,
+) -> str:
+    """Poll the push-TAN status once and return the ``status`` string.
 
-    Returns the ``status`` string (``PENDING`` or ``AUTHENTICATED``) or
-    ``None`` on a non-200 response so the caller can retry.
+    ``poll_url`` must already be resolved via :func:`resolve_server_link`.
+    Raises :class:`RateLimitError` / :class:`ServerError` /
+    :class:`TransportError` for transient problems and
+    :class:`AuthenticationError` for everything else that is not ``200``.
     """
+    what = "TAN status poll"
+    response = await send(
+        ctx, "GET", poll_url, what=what, headers=ctx.bearer_headers(access_token), timeout=timeout
+    )
+    _raise_for_auth_status(response, what=what, error=AuthenticationError)
     try:
-        response = await http.get(
-            f"{base_url}{poll_url}",
-            headers=_bearer_headers(access_token, session_id),
-        )
-    except httpx.TimeoutException:
-        return None
-
-    if response.status_code != 200:
-        return None
-    status = response.json().get("status")
-    return str(status) if status is not None else None
+        data = parse_json(response, what=what)
+    except ResponseFormatError as e:
+        raise AuthenticationError(str(e)) from e
+    status = data.get("status") if isinstance(data, dict) else None
+    if not isinstance(status, str) or not status:
+        raise AuthenticationError("TAN status response has no status")
+    return status
 
 
 async def activate_session(
-    http: httpx.AsyncClient,
-    base_url: str,
+    ctx: ApiContext,
     *,
     access_token: str,
-    session_id: str,
     session_uuid: str,
     tan_challenge_id: str,
 ) -> None:
-    """Step 4b: Finalise TAN activation via PATCH on the session."""
-    try:
-        response = await http.patch(
-            f"{base_url}/api/session/clients/user/v1/sessions/{session_uuid}",
-            headers={
-                **_bearer_headers(access_token, session_id),
-                "Content-Type": "application/json",
-                "x-once-authentication-info": json.dumps({"id": tan_challenge_id}),
-            },
-            json={
-                "identifier": session_uuid,
-                "sessionTanActive": True,
-                "activated2FA": True,
-            },
-        )
-    except httpx.TimeoutException as e:
-        raise NetworkTimeoutError("Session activation timed out") from e
-
-    if response.status_code >= 400:
-        raise SessionActivationError(f"Session activation failed: {response.status_code}")
+    """Step 4b: activate the session-TAN via ``PATCH``."""
+    what = "Session activation"
+    response = await send(
+        ctx,
+        "PATCH",
+        build_url(ctx.base_url, f"{_SESSIONS_PATH}/{quote_segment(session_uuid)}"),
+        what=what,
+        headers={
+            **ctx.bearer_headers(access_token),
+            "Content-Type": "application/json",
+            "x-once-authentication-info": json.dumps({"id": tan_challenge_id}),
+        },
+        json_body={"identifier": session_uuid, "sessionTanActive": True, "activated2FA": True},
+    )
+    _raise_for_auth_status(response, what=what, error=SessionActivationError)
 
 
 # ---------------------------------------------------------------------------
-# Banking endpoints
+# Generic authenticated GETs
 # ---------------------------------------------------------------------------
 
 
-async def get_account_balances(
-    http: httpx.AsyncClient,
-    base_url: str,
+async def get_json(
+    ctx: ApiContext,
+    path: str,
     *,
     access_token: str,
-    session_id: str,
+    what: str,
     params: Optional[dict[str, str]] = None,
-) -> dict[str, Any]:
-    """``GET /api/banking/clients/user/v2/accounts/balances``.
-
-    Returns the raw response dict with a ``values`` array of account
-    balances. See :class:`~comdirect_client.models.AccountBalance`.
-    """
-    try:
-        response = await http.get(
-            f"{base_url}/api/banking/clients/user/v2/accounts/balances",
-            headers=_bearer_headers(access_token, session_id),
-            params=params,
-        )
-    except httpx.TimeoutException as e:
-        raise NetworkTimeoutError("Account balances request timed out") from e
-
-    _raise_for_banking_status(response, endpoint="account balances")
-    return response.json()  # type: ignore[no-any-return]
+    not_found: type[ComdirectAPIError] = NotFoundError,
+) -> Any:
+    """Authenticated ``GET`` that must answer ``200`` with a JSON body."""
+    response = await send(
+        ctx,
+        "GET",
+        build_url(ctx.base_url, path),
+        what=what,
+        headers=ctx.bearer_headers(access_token),
+        params=params,
+    )
+    raise_for_status(response, expected=_OK, what=what, not_found=not_found)
+    return parse_json(response, what=what)
 
 
-async def get_transactions(
-    http: httpx.AsyncClient,
-    base_url: str,
+async def get_document(
+    ctx: ApiContext,
+    path: str,
     *,
     access_token: str,
-    session_id: str,
-    account_id: str,
-    params: Optional[dict[str, str]] = None,
-) -> dict[str, Any]:
-    """``GET /api/banking/v1/accounts/{accountId}/transactions``.
-
-    Returns the raw response dict with a ``values`` array of transactions
-    and a ``paging`` object containing ``index`` and ``matches``.
-    """
-    try:
-        response = await http.get(
-            f"{base_url}/api/banking/v1/accounts/{account_id}/transactions",
-            headers=_bearer_headers(access_token, session_id),
-            params=params,
-        )
-    except httpx.TimeoutException as e:
-        raise NetworkTimeoutError("Transactions request timed out") from e
-
-    _raise_for_banking_status(response, endpoint="transactions", account_id=account_id)
-    return response.json()  # type: ignore[no-any-return]
-
-
-# ---------------------------------------------------------------------------
-# Response / error helpers
-# ---------------------------------------------------------------------------
-
-
-AUTH_STATUS_CODES = {401}
-
-
-def _raise_for_banking_status(
-    response: httpx.Response,
-    *,
-    endpoint: str,
-    account_id: Optional[str] = None,
-) -> None:
-    """Map HTTP status codes from banking endpoints to library exceptions.
-
-    Passes through ``401`` — the caller handles refresh + retry. Raises the
-    appropriate exception for any other 4xx/5xx response.
-    """
-    status = response.status_code
-    if status < 400 or status in AUTH_STATUS_CODES:
-        return
-    if status == 404:
-        if account_id is not None:
-            raise AccountNotFoundError(f"Account {account_id} not found")
-        raise AccountNotFoundError(f"Resource not found for {endpoint}")
-    if status == 422:
-        raise ValidationError(f"Invalid request parameters for {endpoint}")
-    if status >= 500:
-        raise ServerError(f"API server returned {status} for {endpoint}")
-    # Any other 4xx is treated as a generic validation error.
-    raise ValidationError(f"Unexpected {status} response for {endpoint}")
-
-
-# ---------------------------------------------------------------------------
-# Brokerage endpoints (read-only)
-# ---------------------------------------------------------------------------
-
-
-async def get_depots(
-    http: httpx.AsyncClient,
-    base_url: str,
-    *,
-    access_token: str,
-    session_id: str,
-) -> dict[str, Any]:
-    """``GET /api/brokerage/clients/user/v3/depots`` — list depots."""
-    try:
-        response = await http.get(
-            f"{base_url}/api/brokerage/clients/user/v3/depots",
-            headers=_bearer_headers(access_token, session_id),
-        )
-    except httpx.TimeoutException as e:
-        raise NetworkTimeoutError("Depots request timed out") from e
-    _raise_for_banking_status(response, endpoint="depots")
-    return response.json()  # type: ignore[no-any-return]
-
-
-async def get_depot_positions(
-    http: httpx.AsyncClient,
-    base_url: str,
-    *,
-    access_token: str,
-    session_id: str,
-    depot_id: str,
-    params: Optional[dict[str, str]] = None,
-) -> dict[str, Any]:
-    """``GET /api/brokerage/v3/depots/{depotId}/positions``."""
-    try:
-        response = await http.get(
-            f"{base_url}/api/brokerage/v3/depots/{depot_id}/positions",
-            headers=_bearer_headers(access_token, session_id),
-            params=params,
-        )
-    except httpx.TimeoutException as e:
-        raise NetworkTimeoutError("Depot positions request timed out") from e
-    _raise_for_banking_status(response, endpoint="depot positions")
-    return response.json()  # type: ignore[no-any-return]
-
-
-async def get_depot_position(
-    http: httpx.AsyncClient,
-    base_url: str,
-    *,
-    access_token: str,
-    session_id: str,
-    depot_id: str,
-    position_id: str,
-    params: Optional[dict[str, str]] = None,
-) -> dict[str, Any]:
-    """``GET /api/brokerage/v3/depots/{depotId}/positions/{positionId}``."""
-    try:
-        response = await http.get(
-            f"{base_url}/api/brokerage/v3/depots/{depot_id}/positions/{position_id}",
-            headers=_bearer_headers(access_token, session_id),
-            params=params,
-        )
-    except httpx.TimeoutException as e:
-        raise NetworkTimeoutError("Depot position request timed out") from e
-    _raise_for_banking_status(response, endpoint="depot position")
-    return response.json()  # type: ignore[no-any-return]
-
-
-async def get_depot_transactions(
-    http: httpx.AsyncClient,
-    base_url: str,
-    *,
-    access_token: str,
-    session_id: str,
-    depot_id: str,
-    params: Optional[dict[str, str]] = None,
-) -> dict[str, Any]:
-    """``GET /api/brokerage/v3/depots/{depotId}/transactions``.
-
-    Accepts ``min-bookingDate`` / ``max-bookingDate`` either as ISO dates or
-    as a relative offset string like ``-10d``.
-    """
-    try:
-        response = await http.get(
-            f"{base_url}/api/brokerage/v3/depots/{depot_id}/transactions",
-            headers=_bearer_headers(access_token, session_id),
-            params=params,
-        )
-    except httpx.TimeoutException as e:
-        raise NetworkTimeoutError("Depot transactions request timed out") from e
-    _raise_for_banking_status(response, endpoint="depot transactions")
-    return response.json()  # type: ignore[no-any-return]
-
-
-async def get_depot_orders(
-    http: httpx.AsyncClient,
-    base_url: str,
-    *,
-    access_token: str,
-    session_id: str,
-    depot_id: str,
-    params: Optional[dict[str, str]] = None,
-) -> dict[str, Any]:
-    """``GET /api/brokerage/depots/{depotId}/v3/orders`` — order book.
-
-    Date range filters use the timestamp format
-    ``YYYY-MM-DDThh:mm:ss,ff`` (UTC) passed as ``min-creationTimeStamp`` /
-    ``max-creationTimeStamp``.
-    """
-    try:
-        response = await http.get(
-            f"{base_url}/api/brokerage/depots/{depot_id}/v3/orders",
-            headers=_bearer_headers(access_token, session_id),
-            params=params,
-        )
-    except httpx.TimeoutException as e:
-        raise NetworkTimeoutError("Depot orders request timed out") from e
-    _raise_for_banking_status(response, endpoint="depot orders")
-    return response.json()  # type: ignore[no-any-return]
-
-
-async def get_order(
-    http: httpx.AsyncClient,
-    base_url: str,
-    *,
-    access_token: str,
-    session_id: str,
-    order_id: str,
-) -> dict[str, Any]:
-    """``GET /api/brokerage/v3/orders/{orderId}`` — single order with
-    executions."""
-    try:
-        response = await http.get(
-            f"{base_url}/api/brokerage/v3/orders/{order_id}",
-            headers=_bearer_headers(access_token, session_id),
-        )
-    except httpx.TimeoutException as e:
-        raise NetworkTimeoutError("Order request timed out") from e
-    _raise_for_banking_status(response, endpoint="order")
-    return response.json()  # type: ignore[no-any-return]
-
-
-async def get_instrument(
-    http: httpx.AsyncClient,
-    base_url: str,
-    *,
-    access_token: str,
-    session_id: str,
-    instrument_id: str,
-    params: Optional[dict[str, str]] = None,
-) -> dict[str, Any]:
-    """``GET /api/brokerage/v1/instruments/{instrumentId}``.
-
-    ``instrument_id`` can be a WKN, ISIN, mnemonic or comdirect's UUID.
-    """
-    try:
-        response = await http.get(
-            f"{base_url}/api/brokerage/v1/instruments/{instrument_id}",
-            headers=_bearer_headers(access_token, session_id),
-            params=params,
-        )
-    except httpx.TimeoutException as e:
-        raise NetworkTimeoutError("Instrument request timed out") from e
-    _raise_for_banking_status(response, endpoint="instrument")
-    return response.json()  # type: ignore[no-any-return]
-
-
-# ---------------------------------------------------------------------------
-# Messages / documents
-# ---------------------------------------------------------------------------
-
-
-async def get_documents(
-    http: httpx.AsyncClient,
-    base_url: str,
-    *,
-    access_token: str,
-    session_id: str,
-    params: Optional[dict[str, str]] = None,
-) -> dict[str, Any]:
-    """``GET /api/messages/clients/user/v2/documents`` — list PostBox docs."""
-    try:
-        response = await http.get(
-            f"{base_url}/api/messages/clients/user/v2/documents",
-            headers=_bearer_headers(access_token, session_id),
-            params=params,
-        )
-    except httpx.TimeoutException as e:
-        raise NetworkTimeoutError("Documents list request timed out") from e
-    _raise_for_banking_status(response, endpoint="documents")
-    return response.json()  # type: ignore[no-any-return]
-
-
-async def get_document_content(
-    http: httpx.AsyncClient,
-    base_url: str,
-    *,
-    access_token: str,
-    session_id: str,
-    document_id: str,
-    accept: str = "application/pdf, text/html",
-    predocument: bool = False,
+    accept: str,
+    what: str,
 ) -> tuple[bytes, str]:
-    """``GET /api/messages/v2/documents/{documentId}`` (or ``/predocument``).
+    """Authenticated binary download. Returns ``(content, content_type)``.
 
-    Returns ``(content_bytes, content_type)``. Pass ``predocument=True`` to
-    fetch the "Vorschaltseite" variant if ``documentMetaData.predocumentExists``
-    is true.
-
-    The default ``accept`` value covers both MIME types declared by the
-    official Swagger (``application/pdf`` and ``text/html``). Sending the
-    library-wide default ``Accept: application/json`` here leads to
-    ``406 Not Acceptable`` — see COMDIRECT_API.md §11.
+    Only ``200`` with a content type that matches one of the ``accept``
+    media types counts as success, so a JSON error body can never be
+    returned as a "document".
     """
-    suffix = "/predocument" if predocument else ""
-    path = f"{base_url}/api/messages/v2/documents/{document_id}{suffix}"
-    headers = _bearer_headers(access_token, session_id)
-    headers["Accept"] = accept
-    try:
-        response = await http.get(path, headers=headers)
-    except httpx.TimeoutException as e:
-        raise NetworkTimeoutError("Document download timed out") from e
-    _raise_for_banking_status(response, endpoint="document content")
-    return response.content, response.headers.get("content-type", "")
-
-
-# ---------------------------------------------------------------------------
-# Reports
-# ---------------------------------------------------------------------------
-
-
-async def get_all_balances(
-    http: httpx.AsyncClient,
-    base_url: str,
-    *,
-    access_token: str,
-    session_id: str,
-    params: Optional[dict[str, str]] = None,
-) -> dict[str, Any]:
-    """``GET /api/reports/participants/user/v1/allbalances``.
-
-    Consolidated balance view across accounts, depots, cards, loans and
-    fixed-term savings. Filter with ``productType`` /
-    ``clientConnectionType`` / ``targetClientId``.
-    """
-    try:
-        response = await http.get(
-            f"{base_url}/api/reports/participants/user/v1/allbalances",
-            headers=_bearer_headers(access_token, session_id),
-            params=params,
+    response = await send(
+        ctx,
+        "GET",
+        build_url(ctx.base_url, path),
+        what=what,
+        headers=ctx.bearer_headers(access_token, accept=accept),
+    )
+    raise_for_status(response, expected=_OK, what=what)
+    content_type = response.headers.get("content-type", "")
+    media_type = content_type.split(";")[0].strip().lower()
+    accepted = {a.split(";")[0].strip().lower() for a in accept.split(",") if a.strip()}
+    if not media_type or (media_type not in accepted and "*/*" not in accepted):
+        raise ResponseFormatError(
+            f"{what}: unexpected content type {media_type or '<none>'!r}",
+            status_code=response.status_code,
+            messages=parse_business_messages(response),
         )
-    except httpx.TimeoutException as e:
-        raise NetworkTimeoutError("All balances request timed out") from e
-    _raise_for_banking_status(response, endpoint="all balances")
-    return response.json()  # type: ignore[no-any-return]
+    return response.content, content_type
