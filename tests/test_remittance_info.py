@@ -1,13 +1,15 @@
 """Tests for :mod:`comdirect_client.remittance`.
 
-Test data is taken from real live API responses captured on 2026-04-11 and
-cross-checked against the comdirect online banking web UI. Each sample name
+The samples reproduce the exact *structure* of live API responses that were
+cross-checked against the comdirect online banking web UI on 2026-04-11
+(window widths, markers, padding, SEPA labels). All identifying content —
+merchants, places, card numbers, references, mandate and creditor ids — has
+been replaced by synthetic values of identical length. Each sample name
 refers to the numbered samples in ``COMDIRECT_API.md`` §"`remittanceInfo`
 parsing (Verwendungszweck)".
 """
 
 from comdirect_client.remittance import parse
-
 
 # ---------------------------------------------------------------------------
 # Edge cases
@@ -44,24 +46,24 @@ def test_short_booked_single_line() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Real samples from the live API (verified against web UI)
+# Samples with the structure of live API data (content anonymized)
 # ---------------------------------------------------------------------------
 
 
 def test_sample_7_transfer_with_end_to_end_ref() -> None:
-    """Sample #7 — IBKR transfer, 3 × 37-char windows.
+    """Sample #7 — Broker transfer, 3 × 37-char windows.
 
-    Web UI shows Buchungstext = ``OBK509157898`` and the SEPA label
+    Web UI shows Buchungstext = ``REF000000001`` and the SEPA label
     ``End-to-End-Ref.:`` is extracted into its own field.
     """
     raw = (
-        "01OBK509157898                       "
+        "01REF000000001                       "
         "02End-to-End-Ref.:                   "
-        "03td5txib5a51a530cc9408d             "
+        "03e2e0000000000000000001             "
     )
     result = parse(raw, "BOOKED")
-    assert result.buchungstext_lines == ["OBK509157898"]
-    assert result.end_to_end_reference == "td5txib5a51a530cc9408d"
+    assert result.buchungstext_lines == ["REF000000001"]
+    assert result.end_to_end_reference == "e2e0000000000000000001"
     assert result.mandate_reference is None
     assert result.creditor_id is None
 
@@ -84,26 +86,26 @@ def test_sample_12_bank_fees_four_lines_no_sepa() -> None:
 
 
 def test_sample_16_card_transaction_collapses_double_space() -> None:
-    """Sample #16 — Amazon card transaction, 6 × 37-char windows.
+    """Sample #16 — Marketplace card transaction, 6 × 37-char windows.
 
     Verifies two critical behaviours:
     * chunks are NOT concatenated across windows (merchant wraps from
-      ``AMZN.COM BI`` into ``LL LU`` on the next line)
+      ``ACME.COM BI`` into ``LL LU`` on the next line)
     * the raw double-space in ``'LL  LU'`` collapses to a single space
     """
     raw = (
-        "01AMZN Mktp DE*NI22A6FP4, AMZN.COM BI"
+        "01ACME Mktp DE*AB12C3DE4, ACME.COM BI"
         "02LL  LU                             "
-        "03Karte Nr. 4871 78XX XXXX 3636      "
+        "03Karte Nr. 4000 00XX XXXX 0001      "
         "04Kartenzahlung                      "
         "05comdirect Visa-Debitkarte          "
         "062026-04-07 00:00:00                "
     )
     result = parse(raw, "BOOKED")
     assert result.buchungstext_lines == [
-        "AMZN Mktp DE*NI22A6FP4, AMZN.COM BI",
+        "ACME Mktp DE*AB12C3DE4, ACME.COM BI",
         "LL LU",  # collapsed from raw 'LL  LU'
-        "Karte Nr. 4871 78XX XXXX 3636",
+        "Karte Nr. 4000 00XX XXXX 0001",
         "Kartenzahlung",
         "comdirect Visa-Debitkarte",
         "2026-04-07 00:00:00",
@@ -116,43 +118,43 @@ def test_sample_16_card_transaction_collapses_double_space() -> None:
 
 
 def test_sample_17_direct_debit_no_concatenation() -> None:
-    """Sample #17 — B+B Parkhaus, merchant wraps across windows 01/02."""
+    """Sample #17 — Parking operator, merchant wraps across windows 01/02."""
     raw = (
-        "01B+B PARKHAUS GMBH & CO, WUPPERTAL  "
+        "01MUSTER PARKEN GMBH & CO, BEISPIEL  "
         "02DE                                 "
-        "03Karte Nr. 4871 78XX XXXX 7657      "
+        "03Karte Nr. 4000 00XX XXXX 0002      "
         "04Kartenzahlung                      "
         "05comdirect Visa-Debitkarte          "
         "062026-04-01 00:00:00                "
     )
     result = parse(raw, "BOOKED")
-    # WUPPERTAL and DE stay as separate lines — no reassembly.
+    # BEISPIEL and DE stay as separate lines — no reassembly.
     assert result.buchungstext_lines[:2] == [
-        "B+B PARKHAUS GMBH & CO, WUPPERTAL",
+        "MUSTER PARKEN GMBH & CO, BEISPIEL",
         "DE",
     ]
 
 
-def test_sample_20_drunkenslug_full_sepa_metadata() -> None:
+def test_sample_20_exampleshop_full_sepa_metadata() -> None:
     """Sample #20 — PayPal direct debit with End-to-End + Mandate + Creditor."""
     raw = (
-        "011049447148633/PP.7320.PP/. drunkens"
-        "02lug, Ihr Einkauf bei drunkenslug   "
+        "011000000000001/PP.0000.PP/. examples"
+        "02hop, Ihr Einkauf bei exampleshop   "
         "03End-to-End-Ref.:                   "
-        "041049447148633                      "
+        "041000000000001                      "
         "05CORE / Mandatsref.:                "
-        "064LHJ2255C8KDN                      "
+        "060MANDATE00001                      "
         "07Gläubiger-ID:                      "
-        "08LU96ZZZ0000000000000000058         "
+        "08LU00ZZZ0000000000000000001         "
     )
     result = parse(raw, "BOOKED")
     assert result.buchungstext_lines == [
-        "1049447148633/PP.7320.PP/. drunkens",
-        "lug, Ihr Einkauf bei drunkenslug",
+        "1000000000001/PP.0000.PP/. examples",
+        "hop, Ihr Einkauf bei exampleshop",
     ]
-    assert result.end_to_end_reference == "1049447148633"
-    assert result.mandate_reference == "4LHJ2255C8KDN"
-    assert result.creditor_id == "LU96ZZZ0000000000000000058"
+    assert result.end_to_end_reference == "1000000000001"
+    assert result.mandate_reference == "0MANDATE00001"
+    assert result.creditor_id == "LU00ZZZ0000000000000000001"
 
 
 # ---------------------------------------------------------------------------
@@ -162,11 +164,11 @@ def test_sample_20_drunkenslug_full_sepa_metadata() -> None:
 
 def test_notbooked_single_chunk() -> None:
     """Sample #2-ish — pending card transaction, 2 × 35-char windows."""
-    raw = "JET-Tankstelle Wuppertal DEU       " "2026-04-11T13:31:08                "
+    raw = "XYZ-Tankstelle Musterort DEU       " "2026-01-02T03:04:05                "
     result = parse(raw, "NOTBOOKED")
     assert result.buchungstext_lines == [
-        "JET-Tankstelle Wuppertal DEU",
-        "2026-04-11T13:31:08",
+        "XYZ-Tankstelle Musterort DEU",
+        "2026-01-02T03:04:05",
     ]
 
 
