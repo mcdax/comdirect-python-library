@@ -5,7 +5,7 @@ import json
 import os
 import stat
 import threading
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -23,7 +23,7 @@ BINDING = make_binding(CLIENT_ID, USERNAME, "https://api.comdirect.de")
 
 
 def utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 @pytest.fixture
@@ -542,7 +542,7 @@ def test_token_expiry_is_normalized_to_utc(path: Path) -> None:
     write_raw(path, _v2(token_expiry="2030-01-01T01:00:00+01:00"))
     loaded = store(path).load_tokens()
     assert loaded is not None
-    assert loaded[2] == datetime(2030, 1, 1, tzinfo=timezone.utc)
+    assert loaded[2] == datetime(2030, 1, 1, tzinfo=UTC)
     assert loaded[2].utcoffset() == timedelta(0)
 
 

@@ -5,6 +5,7 @@ tolerate the minimum-payload and full-payload shapes documented in the
 official Swagger. Live API behaviour is not exercised.
 """
 
+from datetime import UTC
 from decimal import Decimal
 
 from comdirect_client.models_brokerage import (
@@ -187,7 +188,7 @@ class TestProductBalance:
 
 class TestTypedDatesAndExtras:
     def test_depot_transaction_dates(self) -> None:
-        from datetime import date, datetime, timezone
+        from datetime import date, datetime
 
         tx = DepotTransaction.from_dict(
             {
@@ -200,7 +201,7 @@ class TestTypedDatesAndExtras:
         )
         assert tx.bookingDate == date(2026, 4, 1)
         assert tx.businessDate == date(2026, 3, 31)
-        assert tx.settlementDate == datetime(2026, 4, 3, tzinfo=timezone.utc)
+        assert tx.settlementDate == datetime(2026, 4, 3, tzinfo=UTC)
         assert tx.fxRate == {"rate": "1.08"}
         assert tx.raw["transactionId"] == "T1"
         assert "raw" not in repr(tx)

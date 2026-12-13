@@ -8,7 +8,7 @@ parses ``remittanceInfo`` via :mod:`comdirect_client.remittance`.
 
 import re
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 
@@ -60,7 +60,7 @@ def parse_api_timestamp(value: Any) -> datetime | None:
     try:
         day = date.fromisoformat(match["date"])
         frac = (match["frac"] or "0")[:6].ljust(6, "0")
-        tz = timezone.utc
+        tz = UTC
         if match["tz"] and match["tz"] != "Z":
             raw_tz = match["tz"].replace(":", "")
             sign = -1 if raw_tz[0] == "-" else 1
@@ -76,7 +76,7 @@ def parse_api_timestamp(value: Any) -> datetime | None:
             int(match["s"] or 0),
             int(frac),
             tzinfo=tz,
-        ).astimezone(timezone.utc)
+        ).astimezone(UTC)
     except (ValueError, OverflowError):
         return None
 

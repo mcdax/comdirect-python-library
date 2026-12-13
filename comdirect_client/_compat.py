@@ -31,7 +31,7 @@ async def wait_with_timeout(aw: Awaitable[T], timeout: float | None) -> T:
         # awaitable a chance to run.
         await _cancel_and_drain(task)
         if task.cancelled():
-            raise asyncio.TimeoutError
+            raise TimeoutError
         return task.result()
     try:
         # asyncio.wait never swallows a cancellation of the waiting task.
@@ -42,7 +42,7 @@ async def wait_with_timeout(aw: Awaitable[T], timeout: float | None) -> T:
     if task not in done:
         await _cancel_and_drain(task)
         if task.cancelled():
-            raise asyncio.TimeoutError
+            raise TimeoutError
     return task.result()
 
 

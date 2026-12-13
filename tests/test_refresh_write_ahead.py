@@ -7,7 +7,7 @@ import json
 import os
 import stat
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -289,7 +289,7 @@ async def test_far_future_retry_block_is_capped_once_and_written_back(
     client = make_client(token_storage_path=str(path))
     await login(client)
     await client._stop_refresh_task()
-    far = datetime.now(timezone.utc) + timedelta(days=30)
+    far = datetime.now(UTC) + timedelta(days=30)
     client._token_storage.save_tokens(
         client._access_token,
         client._refresh_token,
@@ -301,6 +301,6 @@ async def test_far_future_retry_block_is_capped_once_and_written_back(
 
     successor = make_client(token_storage_path=str(path))
     stored = datetime.fromisoformat(file_state(path)["refresh_not_before"])
-    assert stored <= datetime.now(timezone.utc) + timedelta(seconds=86400 + 5)
+    assert stored <= datetime.now(UTC) + timedelta(seconds=86400 + 5)
     remaining = successor._refresh_not_before - time.monotonic()
     assert 86400 - 60 < remaining <= 86400 + 5

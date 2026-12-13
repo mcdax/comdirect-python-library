@@ -2,7 +2,7 @@
 
 import asyncio
 import urllib.parse
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from decimal import Decimal
 
 import httpx
@@ -249,9 +249,7 @@ async def test_depots_and_positions(client, fake) -> None:
     positions = await client.get_depot_positions("DEPOT1")
     assert positions[0].instrument is not None
     assert positions[0].currentPrice is not None
-    assert positions[0].currentPrice.priceDateTime == datetime(
-        2026, 3, 2, 16, 35, tzinfo=timezone.utc
-    )
+    assert positions[0].currentPrice.priceDateTime == datetime(2026, 3, 2, 16, 35, tzinfo=UTC)
     positions = await client.get_depot_positions(
         "DEPOT1", with_instrument=False, without_attributes="depot"
     )
@@ -290,7 +288,7 @@ async def test_orders(client, fake) -> None:
     order = orders[0]
     assert [o.orderId for o in order.subOrders] == ["ORDER1-1", "ORDER1-2"]
     assert order.validity == date(2026, 3, 31)
-    assert order.creationTimestamp == datetime(2026, 3, 2, 9, 0, 0, 123456, tzinfo=timezone.utc)
+    assert order.creationTimestamp == datetime(2026, 3, 2, 9, 0, 0, 123456, tzinfo=UTC)
     single = await client.get_order("ORDER1")
     assert single.executions[0].executionTimestamp is not None
 

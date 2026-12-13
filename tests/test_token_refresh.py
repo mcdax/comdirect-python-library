@@ -1,7 +1,7 @@
 """Token refresh, 401 handling, concurrency and the background refresh loop."""
 
 import asyncio
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -17,11 +17,11 @@ BALANCES = "GET /api/banking/clients/user/v2/accounts/balances"
 
 
 def expire_soon(client, seconds: float = 30) -> None:
-    client._token_expiry = datetime.now(timezone.utc) + timedelta(seconds=seconds)
+    client._token_expiry = datetime.now(UTC) + timedelta(seconds=seconds)
 
 
 def expire_now(client) -> None:
-    client._token_expiry = datetime.now(timezone.utc) - timedelta(seconds=1)
+    client._token_expiry = datetime.now(UTC) - timedelta(seconds=1)
 
 
 def refreshes(fake: FakeComdirect) -> int:

@@ -3,7 +3,7 @@ outcomes, the background loop and the reauth callback contract."""
 
 import asyncio
 import urllib.parse
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -26,7 +26,7 @@ REFRESH_PATH = "/oauth/token"
 
 
 def expire_now(client) -> None:
-    client._token_expiry = datetime.now(timezone.utc) - timedelta(seconds=1)
+    client._token_expiry = datetime.now(UTC) - timedelta(seconds=1)
 
 
 def refresh_requests(fake: FakeComdirect) -> list[dict[str, str]]:

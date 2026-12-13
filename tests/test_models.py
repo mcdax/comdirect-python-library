@@ -1,6 +1,6 @@
 """Data model tests - type structures and parsing."""
 
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from decimal import Decimal
 
 import pytest
@@ -292,18 +292,18 @@ def test_parse_api_date(raw, expected):
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [
-        ("2026-04-11T18:37:11,55", datetime(2026, 4, 11, 18, 37, 11, 550000, tzinfo=timezone.utc)),
+        ("2026-04-11T18:37:11,55", datetime(2026, 4, 11, 18, 37, 11, 550000, tzinfo=UTC)),
         (
             "2026-04-11T18:37:11.1234567Z",
-            datetime(2026, 4, 11, 18, 37, 11, 123456, tzinfo=timezone.utc),
+            datetime(2026, 4, 11, 18, 37, 11, 123456, tzinfo=UTC),
         ),
-        ("2026-04-11T18:37:11+0200", datetime(2026, 4, 11, 16, 37, 11, tzinfo=timezone.utc)),
-        ("2026-04-11T18:37:11+02", datetime(2026, 4, 11, 16, 37, 11, tzinfo=timezone.utc)),
-        ("2026-04-11T18:37:11-01:30", datetime(2026, 4, 11, 20, 7, 11, tzinfo=timezone.utc)),
-        ("2026-04-11 18:37", datetime(2026, 4, 11, 18, 37, tzinfo=timezone.utc)),
-        ("2026-04-11", datetime(2026, 4, 11, tzinfo=timezone.utc)),
-        ({"timestamp": "2026-04-11T00:00:00Z"}, datetime(2026, 4, 11, tzinfo=timezone.utc)),
-        ({"dateTime": "2026-04-11T00:00:00Z"}, datetime(2026, 4, 11, tzinfo=timezone.utc)),
+        ("2026-04-11T18:37:11+0200", datetime(2026, 4, 11, 16, 37, 11, tzinfo=UTC)),
+        ("2026-04-11T18:37:11+02", datetime(2026, 4, 11, 16, 37, 11, tzinfo=UTC)),
+        ("2026-04-11T18:37:11-01:30", datetime(2026, 4, 11, 20, 7, 11, tzinfo=UTC)),
+        ("2026-04-11 18:37", datetime(2026, 4, 11, 18, 37, tzinfo=UTC)),
+        ("2026-04-11", datetime(2026, 4, 11, tzinfo=UTC)),
+        ({"timestamp": "2026-04-11T00:00:00Z"}, datetime(2026, 4, 11, tzinfo=UTC)),
+        ({"dateTime": "2026-04-11T00:00:00Z"}, datetime(2026, 4, 11, tzinfo=UTC)),
         ("2026-04-11T25:00:00", None),
         ("2026-13-01", None),
         ("yesterday", None),

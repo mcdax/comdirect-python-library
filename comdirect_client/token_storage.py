@@ -72,7 +72,7 @@ import logging
 import os
 import stat
 import tempfile
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import IO, Any
 
@@ -88,8 +88,8 @@ logger = logging.getLogger(__name__)
 FILE_FORMAT = "comdirect-client/tokens"
 FILE_VERSION = 2
 # Plausible range for a stored expiry; keeps date arithmetic overflow-free.
-_MIN_EXPIRY = datetime(1970, 1, 1, tzinfo=timezone.utc)
-_MAX_EXPIRY = datetime(9000, 1, 1, tzinfo=timezone.utc)
+_MIN_EXPIRY = datetime(1970, 1, 1, tzinfo=UTC)
+_MAX_EXPIRY = datetime(9000, 1, 1, tzinfo=UTC)
 # Same bound as for ``expires_in`` in HTTP responses (http_api.MAX_EXPIRES_IN).
 _MAX_LIFETIME = 86_400
 
@@ -317,7 +317,7 @@ class TokenPersistence:
                 f"Token file {self.storage_path} has invalid datetime format: {e}"
             ) from e
         try:
-            token_expiry = _as_utc(token_expiry).astimezone(timezone.utc)
+            token_expiry = _as_utc(token_expiry).astimezone(UTC)
         except (OverflowError, ValueError):
             token_expiry = _MIN_EXPIRY - timedelta(days=1)  # rejected below
         if not _MIN_EXPIRY <= token_expiry <= _MAX_EXPIRY:
@@ -339,7 +339,7 @@ class TokenPersistence:
         except (KeyError, TypeError, ValueError):
             self.last_refresh_not_before = None
 
-        if token_expiry <= datetime.now(timezone.utc):
+        if token_expiry <= datetime.now(UTC):
             logger.info("Loaded access token is expired; the refresh token may still be valid")
         else:
             logger.debug("Tokens loaded from storage")
@@ -417,7 +417,7 @@ class TokenPersistence:
 
 
 def _as_utc(value: datetime) -> datetime:
-    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value
 
 
 # errno values that mean "directories cannot be fsync-ed here" (the platform

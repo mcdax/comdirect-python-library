@@ -3,6 +3,7 @@
 import inspect
 import math
 import re
+from datetime import UTC
 
 import pytest
 
@@ -271,9 +272,9 @@ def test_parse_retry_after(value, expected) -> None:
 
 
 def test_parse_retry_after_http_date_in_future() -> None:
-    from datetime import datetime, timezone
+    from datetime import datetime
 
-    now = datetime(2015, 10, 21, 7, 27, 0, tzinfo=timezone.utc)
+    now = datetime(2015, 10, 21, 7, 27, 0, tzinfo=UTC)
     assert parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT", now=now) == 60
 
 

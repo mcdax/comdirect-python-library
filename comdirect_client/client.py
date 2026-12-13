@@ -72,7 +72,7 @@ import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterable
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from typing import Any, TypeVar
 
 import httpx
@@ -145,7 +145,7 @@ _reauth_origin: "contextvars.ContextVar[tuple[ComdirectClient, int] | None]" = (
 
 
 def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _require_number(name: str, value: Any, *, minimum: float, maximum: float = math.inf) -> float:
@@ -1471,7 +1471,7 @@ class ComdirectClient:
                     # cancellation from close()/logout() if the wakeup fires
                     # in the same iteration (see comdirect_client._compat).
                     await wait_with_timeout(wakeup.wait(), timeout)
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     pass
                 continue
             try:

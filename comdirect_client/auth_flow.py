@@ -230,7 +230,7 @@ async def _wait_for_push_tan(
                 ),
                 timeout=remaining,
             )
-        except asyncio.TimeoutError:
+        except TimeoutError:
             break  # the TAN deadline passed while the poll was in flight
         except RateLimitError as e:
             logger.warning("TAN status poll rate limited; backing off")
