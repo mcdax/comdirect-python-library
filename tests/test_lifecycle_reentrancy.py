@@ -93,7 +93,7 @@ async def test_cancelled_caller_still_gets_cancelled_error_when_logout_aborts_th
 
 
 async def test_close_and_logout_inside_the_reauth_callback_raise(
-    fake: FakeComdirect, make_client
+    fake: FakeComdirect, make_client, caplog: pytest.LogCaptureFixture
 ) -> None:
     client = make_client()
     errors: list[str] = []
@@ -110,6 +110,8 @@ async def test_close_and_logout_inside_the_reauth_callback_raise(
     assert len(errors) == 2
     assert "close() cannot be awaited inside the reauth callback" in errors[0]
     assert "asyncio.create_task(client.logout())" in errors[1]
+    # The hint also reaches the log (the callback wrapper logs only the type).
+    assert "use asyncio.create_task(client.close()) instead" in caplog.text
     await client.authenticate()  # the client is still open and usable
     assert client.is_authenticated()
 

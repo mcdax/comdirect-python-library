@@ -738,8 +738,8 @@ async def create_tan_challenge(
     cannot answer — and every challenge counts towards the lock after five
     unanswered ones. So push-TAN is requested explicitly. The PDF describes
     this header only for the *repeated* validate call (choosing another
-    method after the first challenge); sending it on the first call is not
-    yet verified against the live API.
+    method after the first challenge); sending it on the first call was
+    verified against the live API on 2026-12-13.
 
     Swagger documents ``200``; COMDIRECT_API.md observed ``201`` — both accepted.
     """

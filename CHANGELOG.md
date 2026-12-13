@@ -98,8 +98,7 @@ First release after 0.1.0. Compared with the published 0.1.0 wheel:
   (refreshing an expired one first); otherwise it only clears locally and
   returns `False`.
 - `logout()` cancels running reauth callbacks; a callback scheduled before a
-  `logout()` that calls `authenticate()` gets `AuthenticationError` (unless
-  it ran that logout itself). A login requested during `logout()` is a new
+  `logout()` that calls `authenticate()` gets `AuthenticationError`. A login requested during `logout()` is a new
   login that starts after it (it never joins the cancelled one).
 - `close()` runs as one shielded cleanup: concurrent calls wait for the same
   one, cancelling a caller no longer releases the token file early. A

@@ -413,13 +413,13 @@ FUNCTION refreshTokenIfNeeded():
     refresh_threshold = token_expiry_time - 120 seconds  # 2 minutes before expiry
     
     IF current_time >= refresh_threshold:
-        success = attemptTokenRefresh()
-        
-        IF NOT success:
-            # Refresh failed, restart full authentication
-            success = performFullAuthentication()
-        
-        RETURN success
+        result = attemptTokenRefresh()   # retried a few times on transient errors
+
+        IF result == INVALID_GRANT:
+            # Refresh token used up or expired: restart full authentication
+            RETURN performFullAuthentication()
+
+        RETURN result == SUCCESS         # transient failure: keep tokens, try later
     
     RETURN true  # Token still valid
 

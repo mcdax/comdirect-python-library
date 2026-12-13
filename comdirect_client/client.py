@@ -1429,10 +1429,13 @@ class ComdirectClient:
         """``close()``/``logout()`` wait for the reauth callbacks, so awaiting
         them inside one would wait for itself."""
         if asyncio.current_task() in self._reauth_tasks:
-            raise RuntimeError(
+            message = (
                 f"{method}() cannot be awaited inside the reauth callback; "
                 f"use asyncio.create_task(client.{method}()) instead"
             )
+            # The callback wrapper logs only the exception type, so say it here.
+            logger.error(message)
+            raise RuntimeError(message)
 
     def _reauth_epoch(self) -> int | None:
         """Logout epoch of our reauth callback running in this task, if any."""
