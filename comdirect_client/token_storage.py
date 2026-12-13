@@ -9,8 +9,18 @@ File format (version 2)::
       "access_token": "...",
       "refresh_token": "...",
       "token_expiry": "2026-04-11T18:47:05.329571+00:00",
-      "token_lifetime": 599
+      "token_lifetime": 599,
+      "refresh_outcome_unknown": false,
+      "refresh_not_before": null
     }
+
+* **Refresh state** — ``refresh_outcome_unknown`` (the last refresh of this
+  refresh token may have been processed; the client does not resend it
+  automatically) and ``refresh_not_before`` (UTC end of the shared retry
+  block, e.g. from ``Retry-After``) survive a restart. Both are optional:
+  files without them load with ``false`` / ``null``. A malformed
+  ``refresh_outcome_unknown`` counts as ``true`` (never resend by accident),
+  a malformed ``refresh_not_before`` is ignored.
 
 * **Binding** — tokens are only loaded if the file was written for the same
   ``client_id``, username (Zugangsnummer) and normalized API origin. The
@@ -101,8 +111,11 @@ class TokenPersistence:
         self.storage_path: Optional[Path] = None
         self._binding = binding
         self._lock_file: Optional[IO[bytes]] = None
-        # Lifetime (expires_in) of the most recently loaded/saved token.
+        # Lifetime (expires_in) and refresh state of the most recently
+        # loaded/saved token (see module docstring).
         self.last_token_lifetime: Optional[int] = None
+        self.last_refresh_outcome_unknown = False
+        self.last_refresh_not_before: Optional[datetime] = None
         if storage_path is None:
             return
 
@@ -189,12 +202,13 @@ class TokenPersistence:
         token_expiry: datetime,
         *,
         token_lifetime: Optional[int] = None,
+        refresh_outcome_unknown: bool = False,
+        refresh_not_before: Optional[datetime] = None,
     ) -> None:
         """Write tokens atomically with mode ``0600``. No-op if disabled."""
         if self.storage_path is None:
             return
-        if token_expiry.tzinfo is None:
-            token_expiry = token_expiry.replace(tzinfo=timezone.utc)
+        token_expiry = _as_utc(token_expiry)
         document: dict[str, Any] = {
             "format": FILE_FORMAT,
             "version": FILE_VERSION,
@@ -203,6 +217,10 @@ class TokenPersistence:
             "refresh_token": refresh_token,
             "token_expiry": token_expiry.isoformat(),
             "token_lifetime": token_lifetime,
+            "refresh_outcome_unknown": bool(refresh_outcome_unknown),
+            "refresh_not_before": (
+                _as_utc(refresh_not_before).isoformat() if refresh_not_before else None
+            ),
         }
         payload = json.dumps(document).encode("utf-8")
         directory = self.storage_path.parent
@@ -227,6 +245,8 @@ class TokenPersistence:
                 except OSError:
                     pass
         self.last_token_lifetime = token_lifetime
+        self.last_refresh_outcome_unknown = bool(refresh_outcome_unknown)
+        self.last_refresh_not_before = refresh_not_before
         logger.debug("Tokens saved to %s", self.storage_path.name)
 
     def load_tokens(self) -> Optional[tuple[str, str, datetime]]:
@@ -236,7 +256,8 @@ class TokenPersistence:
         or the file must not be used (outdated format, other binding, unsafe
         permissions/owner). Returns ``(access_token, refresh_token,
         token_expiry)`` even for expired tokens — the refresh token may still
-        be valid. Raises :class:`TokenStorageError` for corrupt or unreadable
+        be valid; lifetime and refresh state are left in the ``last_*``
+        attributes. Raises :class:`TokenStorageError` for corrupt or unreadable
         files.
         """
         if self.storage_path is None:
@@ -279,14 +300,21 @@ class TokenPersistence:
             raise TokenStorageError(
                 f"Token file {self.storage_path} has invalid datetime format: {e}"
             ) from e
-        if token_expiry.tzinfo is None:
-            token_expiry = token_expiry.replace(tzinfo=timezone.utc)
+        token_expiry = _as_utc(token_expiry)
         lifetime = data.get("token_lifetime")
         self.last_token_lifetime = (
             lifetime
             if isinstance(lifetime, int) and not isinstance(lifetime, bool) and lifetime > 0
             else None
         )
+        unknown = data.get("refresh_outcome_unknown")
+        self.last_refresh_outcome_unknown = unknown is not None and unknown is not False
+        try:
+            self.last_refresh_not_before = _as_utc(
+                datetime.fromisoformat(data["refresh_not_before"])
+            )
+        except (KeyError, TypeError, ValueError):
+            self.last_refresh_not_before = None
 
         if token_expiry <= datetime.now(timezone.utc):
             logger.info("Loaded access token is expired; the refresh token may still be valid")
@@ -363,6 +391,10 @@ class TokenPersistence:
             raise TokenStorageError(f"Failed to read tokens from {self.storage_path}: {e}") from e
         finally:
             os.close(fd)
+
+
+def _as_utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
 
 
 def _fsync_directory(directory: Path) -> None:

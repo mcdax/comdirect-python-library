@@ -383,3 +383,71 @@ def test_lock_is_exclusive(path: Path) -> None:
     second.acquire_lock()
     second.release_lock()
     second.release_lock()  # idempotent
+
+
+# ---------------------------------------------------------------------------
+# Refresh state (unknown outcome, retry block)
+# ---------------------------------------------------------------------------
+
+
+def test_refresh_state_roundtrip(path: Path) -> None:
+    not_before = utc_now() + timedelta(seconds=100)
+    store(path).save_tokens(
+        "a",
+        "r",
+        utc_now(),
+        refresh_outcome_unknown=True,
+        refresh_not_before=not_before,
+    )
+    data = json.loads(path.read_text())
+    assert data["refresh_outcome_unknown"] is True
+    assert data["refresh_not_before"] == not_before.isoformat()
+    loaded = store(path)
+    assert loaded.load_tokens() is not None
+    assert loaded.last_refresh_outcome_unknown is True
+    assert loaded.last_refresh_not_before == not_before
+
+
+def test_v2_file_without_refresh_state_loads_with_defaults(path: Path) -> None:
+    write_raw(
+        path,
+        {
+            "format": FILE_FORMAT,
+            "version": 2,
+            "binding": BINDING,
+            "access_token": "a",
+            "refresh_token": "r",
+            "token_expiry": utc_now().isoformat(),
+            "token_lifetime": 599,
+        },
+    )
+    loaded = store(path)
+    assert loaded.load_tokens() is not None
+    assert loaded.last_refresh_outcome_unknown is False
+    assert loaded.last_refresh_not_before is None
+
+
+@pytest.mark.parametrize(
+    ("unknown", "not_before", "expect_unknown"),
+    [("yes", "garbage", True), (1, 12, True), (None, None, False)],
+)
+def test_malformed_refresh_state_loads_conservatively(
+    path: Path, unknown: object, not_before: object, expect_unknown: bool
+) -> None:
+    write_raw(
+        path,
+        {
+            "format": FILE_FORMAT,
+            "version": 2,
+            "binding": BINDING,
+            "access_token": "a",
+            "refresh_token": "r",
+            "token_expiry": utc_now().isoformat(),
+            "refresh_outcome_unknown": unknown,
+            "refresh_not_before": not_before,
+        },
+    )
+    loaded = store(path)
+    assert loaded.load_tokens() is not None
+    assert loaded.last_refresh_outcome_unknown is expect_unknown
+    assert loaded.last_refresh_not_before is None
