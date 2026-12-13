@@ -190,8 +190,10 @@ async def _wait_for_push_tan(
     Transient problems (transport errors, ``5xx``, ``429``) are retried
     until the deadline; ``429`` honours ``Retry-After``. Every other non-200
     answer aborts the flow. The deadline is hard: each poll is cancelled when
-    the remaining TAN time is used up (``asyncio.wait_for``), so neither a
-    hanging request nor an approval arriving after the deadline is accepted.
+    the remaining TAN time is used up (``asyncio.wait_for``), and every
+    answer is checked against the deadline again (a blocked event loop can
+    keep ``wait_for`` from firing), so neither a hanging request nor an
+    approval arriving after the deadline is accepted.
     """
     logger.info("Waiting for push-TAN approval (timeout: %ss)", timeout_seconds)
     _notify_tan_status(
@@ -233,6 +235,8 @@ async def _wait_for_push_tan(
         except (TransportError, ServerError) as e:
             logger.warning("Transient error while polling TAN status: %s", type(e).__name__)
             status = None
+        if _monotonic() > deadline:
+            break  # the poll blocked the event loop past the deadline (wait_for could not fire)
 
         elapsed = int(_monotonic() - start)
         if status == "AUTHENTICATED":

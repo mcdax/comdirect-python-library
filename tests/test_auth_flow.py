@@ -565,3 +565,21 @@ async def test_foreign_tan_type_is_not_echoed(fake: FakeComdirect, make_client) 
     with pytest.raises(AuthenticationError, match="Unsupported TAN type") as exc:
         await client.authenticate()
     assert FOREIGN not in str(exc.value)
+
+
+async def test_approval_after_a_blocked_event_loop_is_not_accepted(
+    fake: FakeComdirect, make_client
+) -> None:
+    """A poll that blocks the event loop past the deadline cannot be
+    cancelled by ``wait_for``; its answer must still be rejected."""
+    import time
+
+    def blocking_approval(request: httpx.Request) -> httpx.Response:
+        time.sleep(0.035)
+        return json_response(200, {"status": "AUTHENTICATED"})
+
+    fake.push(f"GET /api/session/v1/authentications/{AUTH_ID}", blocking_approval)
+    client = make_client(tan_timeout_seconds=0.02, tan_poll_interval_seconds=0.005)
+    with pytest.raises(TANTimeoutError):
+        await client.authenticate()
+    assert fake.count("PATCH", f"{SESSIONS}/{SESSION_UUID}") == 0
