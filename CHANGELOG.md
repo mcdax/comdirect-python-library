@@ -41,15 +41,15 @@ First release after 0.1.0. Compared with the published 0.1.0 wheel:
   | API `500` / other `5xx` | `ServerError` / `httpx.HTTPStatusError` | `ServerError` |
   | `3xx`, unexpected `2xx`, non-JSON or malformed body | `httpx.HTTPStatusError` / treated as success / `KeyError`, `JSONDecodeError` | `ResponseFormatError` |
   | timeout | `NetworkTimeoutError` | `NetworkTimeoutError` (`request_sent` tells whether it was sent) |
-  | other transport errors | raw `httpx` exception | `TransportError` |
+  | other transport/`httpx` errors | raw `httpx` exception | `TransportError`; undecodable body (broken gzip) → `ResponseFormatError` |
   | login: `401` password grant / other `4xx` | `AuthenticationError` | `AuthenticationError` (step 4b: `SessionActivationError`) |
   | login: `429` / `5xx` | `AuthenticationError` | `RateLimitError` / `ServerError` |
   | refresh `401` | tokens cleared, callback `"token_refresh_failed"` | `invalid_token`/no code → same; `invalid_client` etc. → `AuthenticationError`, tokens kept |
-  | refresh `400 invalid_grant` | `refresh_token()` → `False`, tokens kept (background loop then cleared them and stopped) | tokens cleared, callback, `TokenExpiredError` |
-  | refresh timeout / `5xx` / `408` / malformed `200` | `False`; background loop cleared the tokens, called `"automatic_refresh_failed"` and stopped | `RefreshOutcomeUnknownError`, tokens kept, not resent automatically, callback `"refresh_outcome_unknown"` |
+  | refresh `400 invalid_grant` / `invalid_token` | `refresh_token()` → `False`, tokens kept (background loop then cleared them and stopped) | tokens cleared, callback, `TokenExpiredError` |
+  | refresh timeout / `5xx` / `408` / malformed or undecodable `200` / aborted by `close()`/`logout()` | `False`; background loop cleared the tokens, called `"automatic_refresh_failed"` and stopped | `RefreshOutcomeUnknownError`, tokens kept, not resent automatically (also after a restart), callback `"refresh_outcome_unknown"` |
   | refresh connect error | raw `httpx.ConnectError` (background loop retried every 10 s) | retried twice, then shared retry block; tokens kept |
   | refresh `429` | `False`; background loop cleared the tokens and stopped | retried twice (`Retry-After`), then shared retry block; tokens kept |
-  | any call after `close()` | not checked | `ClientClosedError` |
+  | network operation after `close()` | not checked | `ClientClosedError` |
 
 ### ⚠️ Breaking / behaviour changes
 
@@ -83,8 +83,28 @@ First release after 0.1.0. Compared with the published 0.1.0 wheel:
 - `logout()` returns `True` only when the server confirms with `200`/`204`
   (a `401` is no confirmation); it raises `TokenStorageError` if the token
   file cannot be deleted (local memory is cleared anyway).
-- After `close()` every method, including `refresh_token()`, raises
-  `ClientClosedError`.
+- After `close()` began, network operations (API calls, `authenticate()`,
+  `refresh_token()`, `logout()`) raise `ClientClosedError`; it is also
+  checked right before each request is sent.
+- The token file (still version 2) stores the refresh state:
+  `refresh_outcome_unknown` and `refresh_not_before` (UTC). After a restart an
+  unknown outcome is still not resent automatically (the reauth callback gets
+  `"refresh_outcome_unknown"` on the first `async with`/call) and a retry
+  block (at most 24 h) still applies. Files without these fields load as
+  before.
+- A refresh that `close()`/`logout()` had to abort on the wire counts as
+  unknown outcome. `logout()` then does not refresh again; it revokes with
+  the access token if it is still valid, otherwise it only clears locally
+  and returns `False` (no revoke request with an expired token).
+- `logout()` cancels running reauth callbacks; a callback scheduled before a
+  `logout()` that calls `authenticate()` gets `AuthenticationError` (unless
+  it ran that logout itself). A login requested during `logout()` starts
+  after it instead of running in parallel.
+- `close()` runs as one shielded cleanup: concurrent calls wait for the same
+  one, cancelling a caller no longer releases the token file early.
+- A refresh answered with `400 invalid_token` drops the tokens like
+  `invalid_grant` (`403` still does not).
+- `ParsedRemittance` `repr()` hides the Buchungstext and the references.
 - `fetch_all_booked_transactions()` raises `ResponseFormatError` when the
   server returns a page for another offset, a page brings no new rows or the
   page limit is reached (no silently incomplete lists).
@@ -144,11 +164,15 @@ First release after 0.1.0. Compared with the published 0.1.0 wheel:
 - Concurrent `authenticate()` calls share one login (one TAN).
 - `logout()` is serialized with login and refresh: it awaits a running
   refresh and revokes the newest token, refreshes an expired access token
-  before revoking, clears local state even when cancelled, and a login
+  before revoking (unless the last outcome is unknown), never resends an
+  aborted refresh, clears local state even when cancelled, and a login
   started meanwhile survives it.
 - `close()` awaits a refresh already on the wire (bounded) so the rotated
-  token is saved before the file lock is released; nothing touches the file
-  afterwards.
+  token is saved before the file lock is released — also when the caller of
+  `close()` is cancelled; nothing touches the file afterwards.
+- The retry backoff no longer overflows after many failures, and absurd
+  `Retry-After` values are capped.
+- The TAN deadline also holds when a poll blocks the event loop past it.
 - The background refresh starts after restoring tokens and after explicit
   refreshes, keeps running after a rejected token or a re-login from the
   reauth callback, and wakes up when the token expiry changes.

@@ -148,19 +148,19 @@ is keyword-only.
 - Use as an async context manager (`async with ComdirectClient(...) as client:`), or call `await client.close()` on shutdown.
 - `base_url` must be `https`. Plain `http` is only accepted with `allow_insecure_http=True` (local test servers). Polling links returned by the server are only followed if they are relative or point to the same origin.
 - `token_storage_path` enables persistent login across process restarts — see [Token management](#token-management).
-- `reauth_callback(reason)` runs (sync or async) when the stored refresh token was rejected and the tokens were dropped.
+- `reauth_callback(reason)` runs (sync or async) when the stored refresh token was rejected and the tokens were dropped (`"token_refresh_failed"` / `"automatic_refresh_failed"`), or when a refresh had an unknown outcome and the tokens are kept but not resent automatically (`"refresh_outcome_unknown"`, also for such a state loaded from the token file).
 - `tan_status_callback(status, data)` fires during push-TAN polling — status is one of `"requested"`, `"pending"`, `"approved"`, `"timeout"`.
-- Timing parameters are validated: `token_refresh_threshold_seconds` 1–3600 (capped at half the token lifetime at runtime), `timeout_seconds` > 0, `tan_poll_interval_seconds` < `tan_timeout_seconds`. The TAN timeout is a hard deadline for the polling phase: a poll still running when it expires is cancelled, and an approval that arrives later is not accepted (`TANTimeoutError`). Steps 4b/5 after the approval use the normal `timeout_seconds`.
+- Timing parameters are validated: `token_refresh_threshold_seconds` 1–3600 (capped at half the token lifetime at runtime), `timeout_seconds` > 0, `tan_poll_interval_seconds` < `tan_timeout_seconds`. The TAN timeout is a hard deadline for the polling phase: a poll still running when it expires is cancelled, and an approval that arrives later is not accepted (`TANTimeoutError`) — also when a blocked event loop delays the deadline check. Steps 4b/5 after the approval use the normal `timeout_seconds`.
 - `http_client` lets you pass a pre-configured `httpx.AsyncClient` (proxies, custom transport); the client does not close it. Redirects are never followed.
 
 ### Authentication
 
 | Method | What it does |
 |---|---|
-| `await authenticate()` | Runs the full 5-step flow and triggers a push-TAN. Concurrent calls share one login. A failed login leaves existing tokens untouched and is never retried automatically (five unanswered TAN challenges lock the online banking access). `logout()` and `close()` cancel a running login. Raises `AuthenticationError`, `TANTimeoutError`, `SessionActivationError`, plus `TransportError` / `RateLimitError` / `ServerError` for transport/server problems. Only push-TAN (`P_TAN_PUSH`) is supported headlessly. |
+| `await authenticate()` | Runs the full 5-step flow and triggers a push-TAN. Concurrent calls share one login. A failed login leaves existing tokens untouched and is never retried automatically (five unanswered TAN challenges lock the online banking access). `logout()` and `close()` cancel a running login; a login requested during `logout()` starts after it. Called from a reauth callback that was scheduled before a `logout()`, it raises `AuthenticationError` without contacting the server (a stale callback cannot undo a logout). Raises `AuthenticationError`, `TANTimeoutError`, `SessionActivationError`, plus `TransportError` / `RateLimitError` / `ServerError` for transport/server problems. Only push-TAN (`P_TAN_PUSH`) is supported headlessly. |
 | `await refresh_token()` | Refreshes the token pair now. Returns `False` if there is no refresh token, if it was rejected (tokens dropped, reauth callback runs), during a retry block, or on any other failure (tokens kept). After an unknown outcome it *does* resend the current refresh token (opt-in; a rotated token is then rejected). Normally the background task does this for you. |
-| `await logout()` | Cancels a running login, waits for a refresh already on the wire, refreshes an expired access token if possible, revokes the tokens (`DELETE /oauth/revoke`) and deletes them locally, including the token file. Returns `True` only if the server confirmed with `200`/`204`; `False` means the refresh token may still be valid server-side until it expires. Local state is cleared in every case (also on errors/cancellation); a token file that cannot be deleted raises `TokenStorageError`. The next use needs a new TAN. |
-| `await close()` | Stops background work, waits (at most `timeout_seconds` + 1 s) for a refresh already on the wire so a rotated token is saved, closes the HTTP client and releases the token-file lock. Tokens are kept (memory and file) for the next start. Afterwards every method raises `ClientClosedError`. |
+| `await logout()` | Cancels a running login, the background task and running reauth callbacks, waits for a refresh already on the wire (at most `timeout_seconds` + 1 s; an aborted refresh counts as unknown outcome and is never resent), refreshes an expired access token unless the last refresh had an unknown outcome, revokes the tokens (`DELETE /oauth/revoke`) with a valid access token and deletes them locally, including the token file. Returns `True` only if the server confirmed with `200`/`204`; `False` (no valid access token, revoke failed or not confirmed) means the refresh token may still be valid server-side until it expires. Local state is cleared in every case (also on errors/cancellation); a token file that cannot be deleted raises `TokenStorageError`. The next use needs a new TAN. |
+| `await close()` | Stops background work, waits (at most `timeout_seconds` + 1 s) for a refresh already on the wire so a rotated token is saved (otherwise the refresh is aborted and saved as unknown outcome), closes the HTTP client and releases the token-file lock. Concurrent calls wait for the same cleanup; cancelling a caller does not abort it (the file stays locked until it is done). Tokens are kept (memory and file) for the next start. Afterwards network operations (API calls, `authenticate()`, `refresh_token()`, `logout()`) raise `ClientClosedError`; `close()` stays a no-op. |
 | `is_authenticated()` | True if tokens are loaded (even if expired — the refresh token may still be valid). |
 | `get_token_expiry()` | The current access token's expiry as a UTC-aware `datetime`. |
 | `register_reauth_callback(cb)` / `register_tan_status_callback(cb)` | Replace the callbacks after construction. |
@@ -287,8 +287,9 @@ via `with-attr` are never lost. Items that do not match the expected shape
 
 `repr()` of the models masks identifiers (account/client/depot/order/document
 ids, IBANs, references, mandate ids) to their last four characters and hides
-names, remittance text, document names and raw report balances, so logging a
-model does not leak personal data. The attributes keep the full values.
+names, remittance text (also `ParsedRemittance`), document names and raw
+report balances, so logging a model does not leak personal data. The
+attributes keep the full values.
 
 ### Banking
 
@@ -347,9 +348,9 @@ Refresh behaviour:
 
 - **Single-flight**: concurrent requests that need a refresh share one refresh call. A refresh started for tokens that a login has replaced meanwhile never sends anything.
 - **401**: the request is repeated once after one coordinated refresh. A second `401` raises `TokenExpiredError` but keeps the tokens (a `401` can also mean a missing scope for that endpoint).
-- **Rejected refresh token** (`invalid_grant`; `401` with `invalid_token` or without error code): tokens are dropped from memory and file, the reauth callback runs once, requests raise `TokenExpiredError`.
-- **Unknown outcome** (read timeout, connection lost after sending, `5xx` incl. `503`, `408`, malformed `200`): the server may already have rotated the single-use refresh token, so it is **not resent automatically**. Tokens are kept and the access token is used while it is valid; then requests raise `RefreshOutcomeUnknownError`. The reauth callback runs once with `"refresh_outcome_unknown"`. Call `refresh_token()` to resend explicitly or `authenticate()` for a new login.
-- **Not sent / refused** (connection errors, `429`, `invalid_client` and other refused requests): tokens are kept. Connection errors and `429` are retried twice within the call (honouring `Retry-After` up to 30 s). After that a shared retry block applies to every caller, including the background loop (`Retry-After` or exponential backoff 5 s → 60 s); requests that need a refresh meanwhile raise immediately (`RateLimitError` with the remaining `retry_after`, `TransportError`, ...).
+- **Rejected refresh token** (`invalid_grant` or `invalid_token` with `400`/`401`; `401` without error code): tokens are dropped from memory and file, the reauth callback runs once, requests raise `TokenExpiredError`.
+- **Unknown outcome** (read timeout, connection lost after sending, `5xx` incl. `503`, `408`, malformed or undecodable `200`, a refresh aborted on the wire by `close()`/`logout()`): the server may already have rotated the single-use refresh token, so it is **not resent automatically** — also not after a restart, because this state is saved in the token file. Tokens are kept and the access token is used while it is valid; then requests raise `RefreshOutcomeUnknownError`. The reauth callback runs once with `"refresh_outcome_unknown"`. Call `refresh_token()` to resend explicitly or `authenticate()` for a new login.
+- **Not sent / refused** (connection errors, `429`, `invalid_client` and other refused requests): tokens are kept. Connection errors and `429` are retried twice within the call (honouring `Retry-After` up to 30 s). After that a shared retry block applies to every caller, including the background loop (`Retry-After` or exponential backoff 5 s → 60 s); requests that need a refresh meanwhile raise immediately (`RateLimitError` with the remaining `retry_after`, `TransportError`, ...). The block (at most 24 h) is saved in the token file and still applies after a restart (then as `RateLimitError`).
 - The background task runs until `close()`/`logout()`. It waits for a new login after a rejected token or an unknown outcome and picks up new tokens (also from a login inside the reauth callback) and new expiry times immediately.
 
 ### Persistence
@@ -365,6 +366,8 @@ async with ComdirectClient(
 ```
 
 The token file (format version 2):
+
+- also stores the refresh state: `refresh_outcome_unknown` (the last refresh may have been processed — not resent automatically, the reauth callback gets `"refresh_outcome_unknown"` on the first `async with`/call after the restart) and `refresh_not_before` (UTC end of the retry block). Both fields are optional; a malformed `refresh_outcome_unknown` counts as `true`.
 
 - is **bound** to `client_id`, username and the API origin (stored as a SHA-256 digest). Files written for other credentials, other origins, or in the old unversioned 0.1.x format are ignored with an info log and the client asks for a new login, which then overwrites the file. **Upgrading from 0.1.x therefore needs one new TAN.**
 - is written **atomically**: unique temp file in the same directory (`mkstemp`, mode `0600`), `fsync`, `os.replace`. A symlink at the target is replaced, never followed.
@@ -391,12 +394,15 @@ async with ComdirectClient(..., reauth_callback=on_reauth) as client:
 ```
 
 The callback may be sync or return any awaitable. It runs once per rejected
-refresh token (after the tokens were dropped) or unknown refresh outcome, in
-its own task and without any lock held: the failing request does not wait for
-it, and it may call `authenticate()` — tokens obtained that way are kept and
-the background refresh continues with them. It does not run for failures that
-were not sent, during `logout()` or after `close()` (`close()` cancels a
-running callback).
+refresh token (after the tokens were dropped) or unknown refresh outcome
+(also one loaded from the token file), in its own task and without any lock
+held: the failing request does not wait for it, and it may call
+`authenticate()` — tokens obtained that way are kept and the background
+refresh continues with them. It does not run for failures that were not sent,
+during `logout()` or after `close()`. `logout()` and `close()` cancel running
+callbacks; a callback scheduled before a `logout()` that still calls
+`authenticate()` gets `AuthenticationError` (a callback may call `logout()`
+and then `authenticate()` itself).
 
 ---
 
@@ -410,12 +416,12 @@ Library failures are raised as subclasses of `ComdirectAPIError` (including `Tok
 | `TANTimeoutError` | Push-TAN not approved within `tan_timeout_seconds` |
 | `SessionActivationError` | PATCH session activation failed |
 | `TokenExpiredError` | Not authenticated, refresh token rejected, `401` even after a refresh, or a refresh needed while `logout()` runs |
-| `RefreshOutcomeUnknownError` | A refresh may have been processed (timeout after sending, `5xx`, `408`, malformed `200`); not resent automatically, original error in `__cause__` |
-| `ClientClosedError` | Any call after `close()` |
-| `TransportError` | Connection/protocol failure (`request_sent` tells whether the server may have seen the request) |
+| `RefreshOutcomeUnknownError` | A refresh may have been processed (timeout after sending, `5xx`, `408`, malformed/undecodable `200`, aborted on the wire); not resent automatically (also after a restart), original error in `__cause__` if there was one |
+| `ClientClosedError` | Network operations (API calls, `authenticate()`, `refresh_token()`, `logout()`) after `close()` began |
+| `TransportError` | Connection/protocol failure and every other `httpx` error (`request_sent` tells whether the server may have seen the request) |
 | `NetworkTimeoutError` | Timeout (subclass of `TransportError`) |
 | `RateLimitError` | `429`; `retry_after` holds the `Retry-After` delay in seconds (or `None`) |
-| `ResponseFormatError` | Unexpected status (`3xx`, unexpected `2xx`), content type or body shape, malformed items, or `fetch_all_booked_transactions` losing track of the pages |
+| `ResponseFormatError` | Unexpected status (`3xx`, unexpected `2xx`), content type or body shape, undecodable body (e.g. broken gzip), malformed items, or `fetch_all_booked_transactions` losing track of the pages |
 | `NotFoundError` | `404`, or an instrument lookup without result |
 | `AccountNotFoundError` | `404` on account endpoints (subclass of `NotFoundError`) |
 | `ValidationError` | `422` and other `4xx` on API calls (bad parameter values, unsupported paging, `406`, ...) |
@@ -423,8 +429,8 @@ Library failures are raised as subclasses of `ComdirectAPIError` (including `Tok
 | `TokenStorageError` | Token file unreadable, corrupt or unwritable; `TokenStorageLockedError` if in use |
 
 During login, `4xx` answers raise `AuthenticationError` (`SessionActivationError`
-for step 4b). For the token refresh, `invalid_grant` (or `401` with
-`invalid_token`/no code) raises `TokenExpiredError`; other refused refresh
+for step 4b). For the token refresh, `invalid_grant` or `invalid_token` (with
+`400` or `401`) and `401` without code raise `TokenExpiredError`; other refused refresh
 requests such as `invalid_client` raise `AuthenticationError` and keep the
 tokens. Exception texts never contain response values: server-supplied OAuth
 codes, TAN types and content types are only shown if they are known constants.
