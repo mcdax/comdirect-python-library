@@ -1018,7 +1018,10 @@ class ComdirectClient:
         self._token_expiry = None
         self._token_lifetime = None
         self._token_generation += 1
-        self._token_storage.clear_tokens()
+        try:
+            self._token_storage.clear_tokens()
+        except TokenStorageError as e:
+            logger.error("Failed to delete the token file: %s", type(e).__name__)
         logger.debug("Tokens cleared (memory + storage)")
 
     # Backwards-compatible alias used by older code/tests.

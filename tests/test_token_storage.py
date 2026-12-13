@@ -3,6 +3,7 @@
 import json
 import os
 import stat
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -300,6 +301,76 @@ def test_unreadable_file(path: Path) -> None:
 # ---------------------------------------------------------------------------
 # Locking
 # ---------------------------------------------------------------------------
+
+
+def test_relative_path_is_resolved_once(tmp_path: Path, monkeypatch) -> None:
+    """A later chdir must not redirect reads/writes/deletes to another directory."""
+    home = tmp_path / "home"
+    elsewhere = tmp_path / "elsewhere"
+    home.mkdir()
+    elsewhere.mkdir()
+    monkeypatch.chdir(home)
+    p = TokenPersistence("tokens.json", binding=BINDING)
+    p.acquire_lock()
+    try:
+        assert p.storage_path is not None and p.storage_path.is_absolute()
+        monkeypatch.chdir(elsewhere)
+        p.save_tokens("a", "r", utc_now() + timedelta(minutes=5))
+        assert (home / "tokens.json").exists()
+        assert not (elsewhere / "tokens.json").exists()
+        assert p.load_tokens() is not None
+        p.clear_tokens()
+        assert not (home / "tokens.json").exists()
+    finally:
+        p.release_lock()
+
+
+def test_symlinked_parent_directory_is_resolved(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "link").symlink_to(real, target_is_directory=True)
+    p = TokenPersistence(str(tmp_path / "link" / "tokens.json"), binding=BINDING)
+    assert p.storage_path == real.resolve() / "tokens.json"
+
+
+def test_fifo_at_token_path_does_not_block(path: Path, caplog) -> None:
+    os.mkfifo(path, 0o600)
+    result: list[object] = []
+    worker = threading.Thread(target=lambda: result.append(store(path).load_tokens()), daemon=True)
+    worker.start()
+    worker.join(2)
+    if worker.is_alive():  # unblock the reader so the thread can finish
+        fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+        os.close(fd)
+        worker.join(2)
+        pytest.fail("load_tokens() blocked on a FIFO")
+    assert result == [None]
+    assert "not a regular file" in caplog.text
+
+
+@pytest.mark.parametrize("kind", ["fifo", "directory"])
+def test_lock_path_must_be_a_regular_file(path: Path, kind: str) -> None:
+    lock = path.with_name(path.name + ".lock")
+    if kind == "fifo":
+        os.mkfifo(lock, 0o600)
+    else:
+        lock.mkdir()
+    with pytest.raises(TokenStorageError):
+        store(path).acquire_lock()
+
+
+def test_clear_failure_is_raised(path: Path) -> None:
+    if os.getuid() == 0:
+        pytest.skip("root ignores directory permissions")
+    p = store(path)
+    p.save_tokens("a", "r", utc_now())
+    os.chmod(path.parent, 0o500)
+    try:
+        with pytest.raises(TokenStorageError, match="delete"):
+            p.clear_tokens()
+    finally:
+        os.chmod(path.parent, 0o700)
+    assert path.exists()
 
 
 def test_lock_is_exclusive(path: Path) -> None:

@@ -35,6 +35,13 @@ File format (version 2)::
   each other out. On platforms without ``fcntl`` (Windows) no lock is taken —
   do not share token files there.
 
+* **Trusted directory** — the path is made absolute once at construction
+  (the parent directory is resolved, the file name is not). Put the file in
+  a directory that only your user can write to (e.g. mode ``0700``): whoever
+  can write the directory can replace or delete the file between our checks.
+  A FIFO or other special file at the token or lock path is rejected without
+  blocking.
+
 Tokens are stored in plain text — encrypt the containing volume if your
 threat model needs it.
 """
@@ -100,12 +107,21 @@ class TokenPersistence:
             return
 
         path = Path(storage_path)
-        if not path.parent.exists() or not path.parent.is_dir():
+        if path.name in ("", ".", ".."):
+            raise TokenStorageError("Token storage path must name a file")
+        # Resolve the directory once, so a later chdir cannot redirect reads,
+        # writes or deletes. The file name itself is not resolved: a symlink
+        # at the target is never followed (see module docstring).
+        try:
+            parent = path.parent.resolve(strict=True)
+        except (OSError, RuntimeError):
+            parent = None
+        if parent is None or not parent.is_dir():
             raise TokenStorageError(
                 f"Token storage directory does not exist: {path.parent.absolute()}"
             )
-        self.storage_path = path
-        logger.debug("Token persistence enabled at: %s", self.storage_path.absolute())
+        self.storage_path = parent / path.name
+        logger.debug("Token persistence enabled at: %s", self.storage_path)
 
     # ------------------------------------------------------------------
     # Locking
@@ -129,10 +145,18 @@ class TokenPersistence:
         if fcntl is None:  # pragma: no cover - Windows
             logger.debug("fcntl unavailable; token file is not locked")
             return
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
-            fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            fd = os.open(lock_path, flags, 0o600)
         except OSError as e:
             raise TokenStorageError(f"Cannot open token lock file {lock_path}: {e}") from e
+        try:
+            is_regular = stat.S_ISREG(os.fstat(fd).st_mode)
+        except OSError:  # pragma: no cover - fstat on a fresh fd
+            is_regular = False
+        if not is_regular:
+            os.close(fd)
+            raise TokenStorageError(f"Token lock file {lock_path} is not a regular file")
         lock_file = os.fdopen(fd, "r+b")
         try:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -271,14 +295,23 @@ class TokenPersistence:
         return access_token, refresh_token, token_expiry
 
     def clear_tokens(self) -> None:
-        """Delete the token file. No-op if persistence is disabled."""
+        """Delete the token file. No-op if persistence is disabled.
+
+        Raises :class:`TokenStorageError` if the file exists but cannot be
+        deleted, so callers that promise a complete cleanup (``logout()``)
+        can report it.
+        """
         if self.storage_path is None:
             return
         try:
-            self.storage_path.unlink(missing_ok=True)
-            logger.debug("Token storage cleared: %s", self.storage_path.name)
+            os.unlink(self.storage_path)
+        except FileNotFoundError:
+            pass
         except OSError as e:
-            logger.error("Failed to clear token storage at %s: %s", self.storage_path.name, e)
+            raise TokenStorageError(
+                f"Failed to delete token file {self.storage_path}: {e.strerror or type(e).__name__}"
+            ) from e
+        logger.debug("Token storage cleared: %s", self.storage_path.name)
 
     # ------------------------------------------------------------------
     # Internals
@@ -286,7 +319,9 @@ class TokenPersistence:
 
     def _read_file(self) -> Optional[bytes]:
         assert self.storage_path is not None
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        # O_NONBLOCK: opening a FIFO planted at the path must not hang; the
+        # fstat check below then rejects it. No effect on regular files.
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
             fd = os.open(self.storage_path, flags)
         except FileNotFoundError:
