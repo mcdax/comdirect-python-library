@@ -75,8 +75,8 @@ x-http-request-info: {"clientRequestId": {"sessionId": "{random_uuid}", "request
 ```
 
 **Header Details**:
-- `sessionId`: Generate a random UUID (v4) at the start of authentication, keep it consistent throughout
-- `requestId`: Last 9 digits of current timestamp in milliseconds
+- `sessionId`: Generate a random ID at the start of the session and keep it for all requests. PDF §1.2.2: **at most 32 characters, hexadecimal** — e.g. `uuid4().hex`. (Older versions of this library sent the dashed 36-character UUID form and production accepted it, but that violates the documented format.)
+- `requestId`: 9-digit unsigned number that is **unique within the session** (PDF §1.2.2). The PDF suggests a timestamp like `HHmmssSSS`; "last 9 digits of the millisecond clock" collides when two requests start in the same millisecond, so the library uses a random start value plus a counter.
 
 **Response** (200 OK):
 ```json
@@ -760,13 +760,13 @@ The total length of `remittanceInfo` is always an exact multiple of the window w
 Example (booked, 6 × 37 = 222 chars, merchant name wraps mid-word across windows 01 → 02):
 
 ```
-01AMZN Mktp DE*NI22A6FP4, AMZN.COM BI02LL  LU                             03Karte Nr. 4871 78XX XXXX 3636      04Kartenzahlung                      05comdirect Visa-Debitkarte          062026-04-07 00:00:00                
+01ACME Mktp DE*AB12C3DE4, ACME.COM BI02LL  LU                             03Karte Nr. 4000 00XX XXXX 0001      04Kartenzahlung                      05comdirect Visa-Debitkarte          062026-04-07 00:00:00                
 ```
 
 Example (pending, 2 × 35 = 70 chars):
 
 ```
-JET-Tankstelle Wuppertal DEU       2026-04-11T13:31:08                
+XYZ-Tankstelle Musterort DEU       2026-01-02T03:04:05                
 ```
 
 ### Per-chunk normalization
@@ -781,7 +781,7 @@ This was verified on Sample `#16` chunk 02: the raw API bytes are `'LL  LU      
 
 ### Chunks are NEVER concatenated across windows
 
-Even when a word is wrapped mid-character across two chunks (e.g. `…AMZN.COM BI` + `LL LU` for `AMZN.COM BILL LU`), the web UI renders them as **two separate lines** separated by `<br>`. Do not try to reassemble wrapped words into a single string — the bank itself doesn't, and any naive concatenation would either double-space (if you rstripped) or lose the space (if you didn't). Leave them as separate list entries and let the caller decide how to display them.
+Even when a word is wrapped mid-character across two chunks (e.g. `…ACME.COM BI` + `LL LU` for `ACME.COM BILL LU`), the web UI renders them as **two separate lines** separated by `<br>`. Do not try to reassemble wrapped words into a single string — the bank itself doesn't, and any naive concatenation would either double-space (if you rstripped) or lose the space (if you didn't). Leave them as separate list entries and let the caller decide how to display them.
 
 ### SEPA label extraction (booked transactions only)
 
@@ -795,7 +795,7 @@ For booked transactions, the web UI parses out structured SEPA metadata fields. 
 
 Untested but probable (based on SEPA scheme variants): `COR1 / Mandatsref.:` and `B2B / Mandatsref.:` likely work the same way as `CORE /`. No non-CORE samples appeared in 449 tested transactions.
 
-Chunks **before** the first SEPA label, and any chunks that are not labels or label-values, stay in the Buchungstext as ordinary lines. This means card-transaction trailer chunks (`Karte Nr. 4871 78XX XXXX 3636`, `Kartenzahlung`, `comdirect Visa-Debitkarte`, `YYYY-MM-DD HH:MM:SS`) are **part of the Buchungstext**, not separate fields — the web UI just shows them as additional Buchungstext lines.
+Chunks **before** the first SEPA label, and any chunks that are not labels or label-values, stay in the Buchungstext as ordinary lines. This means card-transaction trailer chunks (`Karte Nr. 4000 00XX XXXX 0001`, `Kartenzahlung`, `comdirect Visa-Debitkarte`, `YYYY-MM-DD HH:MM:SS`) are **part of the Buchungstext**, not separate fields — the web UI just shows them as additional Buchungstext lines.
 
 ### Reference implementation
 
@@ -867,15 +867,15 @@ def parse_remittance_info(remittance_info: str | None, booking_status: str) -> d
 
 ### Verified test cases
 
-Cross-checked against the comdirect online banking web UI for the account under test. Raw API bytes on the left; DOM `textContent` on the right (each line is a separate `<span>` with `<br>` between them in the web UI). Checkmark means the algorithm above produces the same split.
+Cross-checked against the comdirect online banking web UI for the account under test. The table keeps the exact window structure of the captured data, but merchants, places, card numbers, references, mandate and creditor ids are replaced by synthetic values of identical length. Raw API bytes on the left; DOM `textContent` on the right (each line is a separate `<span>` with `<br>` between them in the web UI). Checkmark means the algorithm above produces the same split.
 
 | # | Type / raw length | API `remittanceInfo` (repr) | Web UI "Buchungstext" lines + SEPA fields | ✓ |
 |---|---|---|---|---|
-| 7 | TRANSFER / 111 | `01OBK509157898` `02End-to-End-Ref.:` `03td5txib5a51a530cc9408d` | **Buchungstext:** `OBK509157898` **End-To-End-Referenz:** `td5txib5a51a530cc9408d` | ✓ |
+| 7 | TRANSFER / 111 | `01REF000000001` `02End-to-End-Ref.:` `03e2e0000000000000000001` | **Buchungstext:** `REF000000001` **End-To-End-Referenz:** `e2e0000000000000000001` | ✓ |
 | 12 | BANK_FEES / 148 | `01Entgelt` `02Visa-Kreditkarte` `03Zeitraum: 01.03.2026` `04bis 31.03.2026` | **Buchungstext:** `Entgelt` / `Visa-Kreditkarte` / `Zeitraum: 01.03.2026` / `bis 31.03.2026` | ✓ |
-| 16 | CARD_TRANSACTION / 222 | `01AMZN Mktp DE*NI22A6FP4, AMZN.COM BI` `02LL  LU` `03Karte Nr. 4871 78XX XXXX 3636` `04Kartenzahlung` `05comdirect Visa-Debitkarte` `062026-04-07 00:00:00` | **Buchungstext (6 lines):** `AMZN Mktp DE*NI22A6FP4, AMZN.COM BI` / `LL LU` / `Karte Nr. 4871 78XX XXXX 3636` / `Kartenzahlung` / `comdirect Visa-Debitkarte` / `2026-04-07 00:00:00` — note the `LL  LU` → `LL LU` whitespace collapse | ✓ |
-| 17 | DIRECT_DEBIT / 222 | `01B+B PARKHAUS GMBH & CO, WUPPERTAL` `02DE` `03Karte Nr. 4871 78XX XXXX 7657` `04Kartenzahlung` `05comdirect Visa-Debitkarte` `062026-04-01 00:00:00` | **Buchungstext (6 lines):** `B+B PARKHAUS GMBH & CO, WUPPERTAL` / `DE` / `Karte Nr. 4871 78XX XXXX 7657` / `Kartenzahlung` / `comdirect Visa-Debitkarte` / `2026-04-01 00:00:00` — chunks are NOT concatenated even though the merchant continues on line 02 | ✓ |
-| 20 | DIRECT_DEBIT / 296 | `011049447148633/PP.7320.PP/. drunkens` `02lug, Ihr Einkauf bei drunkenslug` `03End-to-End-Ref.:` `041049447148633` `05CORE / Mandatsref.:` `064LHJ2255C8KDN` `07Gläubiger-ID:` `08LU96ZZZ0000000000000000058` | **Buchungstext:** `1049447148633/PP.7320.PP/. drunkens` / `lug, Ihr Einkauf bei drunkenslug` **End-To-End-Referenz:** `1049447148633` **Mandatsreferenz:** `4LHJ2255C8KDN` **Gläubiger-Identifikationsnummer:** `LU96ZZZ0000000000000000058` | ✓ |
+| 16 | CARD_TRANSACTION / 222 | `01ACME Mktp DE*AB12C3DE4, ACME.COM BI` `02LL  LU` `03Karte Nr. 4000 00XX XXXX 0001` `04Kartenzahlung` `05comdirect Visa-Debitkarte` `062026-04-07 00:00:00` | **Buchungstext (6 lines):** `ACME Mktp DE*AB12C3DE4, ACME.COM BI` / `LL LU` / `Karte Nr. 4000 00XX XXXX 0001` / `Kartenzahlung` / `comdirect Visa-Debitkarte` / `2026-04-07 00:00:00` — note the `LL  LU` → `LL LU` whitespace collapse | ✓ |
+| 17 | DIRECT_DEBIT / 222 | `01MUSTER PARKEN GMBH & CO, BEISPIEL` `02DE` `03Karte Nr. 4000 00XX XXXX 0002` `04Kartenzahlung` `05comdirect Visa-Debitkarte` `062026-04-01 00:00:00` | **Buchungstext (6 lines):** `MUSTER PARKEN GMBH & CO, BEISPIEL` / `DE` / `Karte Nr. 4000 00XX XXXX 0002` / `Kartenzahlung` / `comdirect Visa-Debitkarte` / `2026-04-01 00:00:00` — chunks are NOT concatenated even though the merchant continues on line 02 | ✓ |
+| 20 | DIRECT_DEBIT / 296 | `011000000000001/PP.0000.PP/. examples` `02hop, Ihr Einkauf bei exampleshop` `03End-to-End-Ref.:` `041000000000001` `05CORE / Mandatsref.:` `060MANDATE00001` `07Gläubiger-ID:` `08LU00ZZZ0000000000000000001` | **Buchungstext:** `1000000000001/PP.0000.PP/. examples` / `hop, Ihr Einkauf bei exampleshop` **End-To-End-Referenz:** `1000000000001` **Mandatsreferenz:** `0MANDATE00001` **Gläubiger-Identifikationsnummer:** `LU00ZZZ0000000000000000001` | ✓ |
 
 ### Common pitfalls to avoid
 
@@ -920,7 +920,7 @@ Cross-checked against the comdirect online banking web UI for the account under 
 
 ### 6. Request ID Format
 **Error**: Various 400 errors
-**Solution**: Request ID must be exactly 9 digits. Use last 9 digits of timestamp in milliseconds
+**Solution**: Request ID must be exactly 9 digits and unique within the session. A timestamp-derived value works but can collide for parallel requests; a counter is safer
 
 ### 7. Token Expiration
 **Error**: 401 Unauthorized on banking operations
@@ -970,11 +970,13 @@ The banking and brokerage modules use different date formats for range filters. 
 | Endpoint | Parameter | Format | Example |
 |---|---|---|---|
 | `GET /api/banking/v1/accounts/{accountId}/transactions` | `min-bookingDate`, `max-bookingDate` | ISO date `YYYY-MM-DD` | `2025-06-01` |
-| `GET /api/brokerage/v3/depots/{depotId}/transactions` | `min-bookingDate`, `max-bookingDate` | ISO date **or** negative offset string | `2025-06-01` **or** `-10d` (meaning "last 10 days") |
+| `GET /api/brokerage/v3/depots/{depotId}/transactions` | `min-bookingDate` (Swagger), `max-bookingDate` (PDF §5.1.4 only) | ISO date **or** negative offset string | `2025-06-01` **or** `-10d` (meaning "last 10 days") |
 | `GET /api/brokerage/depots/{depotId}/v3/orders` | `min-creationTimeStamp`, `max-creationTimeStamp` | UTC timestamp `YYYY-MM-DDThh:mm:ss,ff` | `2026-04-11T18:37:11,55` |
-| `GET /api/messages/clients/{user}/v2/documents` | `min-documentDate`, `max-documentDate` | ISO date `YYYY-MM-DD` | `2025-06-01` |
+| `GET /api/messages/clients/{user}/v2/documents` | `min-documentDate`, `max-documentDate` (**experimental**) | ISO date `YYYY-MM-DD` | `2025-06-01` |
 
 **Source**: the corresponding `parameters[].description` fields in `comdirect_rest_api_swagger.json` (quoted verbatim: *"in UTC with the following format: YYYY-MM-DDThh:mm:ss,ff"*, *"Earliest booking date of the transaction. Format: YYYY-MM-DD or as negative offset from the current date e.g. -10d"*). Not verified against live API calls by this document's tests — file a correction PR if you hit deviations.
+
+**Correction (2026-12-13)**: the document date filters are in neither the Swagger (which only lists `paging-first` / `paging-count` for the PostBox) nor the PDF (§9.1.1 lists no filters); the library marks them experimental. For depot transactions the Swagger documents only `isin`, `wkn`, `instrumentId` and `min-bookingDate` — `max-bookingDate`, `bookingStatus`, `transactionDirection`, `transactionType` and `min-`/`max-transactionValue` come from the PDF's filter list (§5.1.4). Filter names are lower-case `isin` / `wkn` in the Swagger (the PDF prose writes `WKN` / `ISIN`); the library follows the Swagger.
 
 ---
 
@@ -984,12 +986,13 @@ Throughout the authentication flow, maintain these values:
 
 ```javascript
 // Generate once at start, reuse throughout
-const sessionId = generateUUID(); // e.g., "d44c2d9b-e799-407d-a723-a2c844dddad6"
+const sessionId = generateUUID().replace(/-/g, ""); // 32 hex chars, e.g. "d44c2d9be799407da723a2c844dddad6"
 
-// Function to generate new request ID for each API call
+// Request IDs: 9 digits, unique within the session (random start + counter)
+let requestCounter = Math.floor(Math.random() * 900000000);
 function generateRequestId() {
-    const timestamp = Date.now().toString(); // e.g., "1699615696255445"
-    return timestamp.slice(-9); // Last 9 digits: "696255445"
+    requestCounter = (requestCounter + 1) % 900000000;
+    return String(100000000 + requestCounter);
 }
 
 // Store throughout flow
@@ -1214,6 +1217,7 @@ If Step 3 or 4 fails:
 
 ## Changelog
 
+- **2026-12-13**: Re-checked against the official PDF and Swagger (no live calls): session id format (max. 32 hex chars), request id uniqueness, provenance of brokerage/document filters (see the correction under "Brokerage date / timestamp filter conventions"). Anonymized the remittance sample table (synthetic values of identical length).
 - **2026-04-16**: Verified every read-only library method against the production API on a real account.
   - **Brokerage / messages / reports endpoints confirmed working**: `get_depots`, `get_depot_positions`, `get_depot_position`, `get_depot_transactions`, `get_depot_orders`, `get_instrument`, `get_documents`, `get_document_content`, `get_all_balances` — all returned 200 and correctly-shaped data on a test account with depots, positions and PostBox documents.
   - **`406 Not Acceptable` on document downloads**: now **verified** against production (see §11). `Accept: application/json` returned status 406 with zero-byte body; `Accept: application/pdf, text/html` returned 200 with 244 KB of HTML. Upgraded the pitfall entry from "reported by fork author" to "verified".
