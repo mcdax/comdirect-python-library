@@ -20,7 +20,8 @@ Rules in short:
 """
 
 from dataclasses import dataclass, field
-from typing import Optional
+
+from comdirect_client._redact import HIDE, MASK, redacted_repr
 
 BOOKED_WINDOW = 37  # 2-char marker + 35-char content
 NOTBOOKED_WINDOW = 35  # pure 35-char content, no marker
@@ -41,13 +42,17 @@ class ParsedRemittance:
 
     ``buchungstext_lines`` contains the lines that the banking web UI shows
     under the "Buchungstext" label — each entry is one visual line as rendered
-    with ``<br>`` separators.
+    with ``<br>`` separators. ``repr()`` hides the text and the references
+    like :class:`~comdirect_client.models.Transaction` does; the attributes
+    keep the full values.
     """
 
-    buchungstext_lines: list[str] = field(default_factory=list)
-    end_to_end_reference: Optional[str] = None
-    mandate_reference: Optional[str] = None
-    creditor_id: Optional[str] = None
+    buchungstext_lines: list[str] = field(default_factory=list, metadata=HIDE)
+    end_to_end_reference: str | None = field(default=None, metadata=HIDE)
+    mandate_reference: str | None = field(default=None, metadata=MASK)
+    creditor_id: str | None = field(default=None, metadata=MASK)
+
+    __repr__ = redacted_repr
 
 
 def _normalize(chunk_content: str) -> str:
@@ -90,7 +95,7 @@ def _split_notbooked(remittance_info: str) -> list[str]:
     ]
 
 
-def parse(remittance_info: Optional[str], booking_status: Optional[str]) -> ParsedRemittance:
+def parse(remittance_info: str | None, booking_status: str | None) -> ParsedRemittance:
     """Parse ``remittanceInfo`` into Buchungstext lines plus SEPA metadata.
 
     Args:

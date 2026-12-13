@@ -2,33 +2,48 @@
 
 [![PyPI version](https://img.shields.io/pypi/v/comdirect-client.svg)](https://pypi.org/project/comdirect-client/)
 [![Tests](https://github.com/mcdax/comdirect-python-library/actions/workflows/tests.yml/badge.svg)](https://github.com/mcdax/comdirect-python-library/actions/workflows/tests.yml)
-[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue)](https://www.python.org/downloads/)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 Async Python client for the comdirect Banking and Brokerage API. Handles
 the OAuth2 + push-TAN login flow, refreshes tokens in the background, and
-gives you typed dataclasses for every read-only endpoint of the public
-comdirect REST API.
+gives you typed dataclasses for the main read-only endpoints: account
+balances and transactions, depots, positions, depot transactions, orders,
+instrument lookup, PostBox documents and the `allbalances` report. Not
+wrapped (yet): the single-account balance endpoint, order dimensions
+(`/brokerage/v3/orders/dimensions`), quotes and every write operation
+(orders, transfers, order validation/cost indication).
 
 > **Heads up**: This code is AI-assisted but has been reviewed and run
-> against production. Every read-only method in this library was
-> end-to-end verified against a real account on 2026-04-16 — see
+> against production. Every read-only method was end-to-end verified
+> against a real account on 2026-04-16 — see
 > [`COMDIRECT_API.md`](COMDIRECT_API.md) for the details, including a
 > corrected `remittanceInfo` parser, live pagination limits, and
-> verified Accept-header behaviour for document downloads.
+> verified Accept-header behaviour for document downloads. The hardening
+> in 0.2.0 (token handling, error mapping, retries) is covered by an offline
+> test suite against a simulated API; it has not been re-run against
+> production yet.
+
+> **Version note**: PyPI currently has only **0.1.0**, which contains the
+> banking basics (balances, transactions) but none of the brokerage,
+> messages, reports, pagination or hardening features described here. They
+> ship with **0.2.0** (unreleased, see [`CHANGELOG.md`](CHANGELOG.md)).
+> Until then install from Git (see below).
 
 ## Features
 
-- **Full OAuth2 + TAN auth** — 5-step flow, push-TAN polling, session activation.
-- **Automatic token refresh** — background task refreshes 120s before expiry.
-- **Token persistence** — optional atomic-write JSON file so restarts don't need a new TAN.
+- **Full OAuth2 + TAN auth** — 5-step flow, push-TAN polling, session activation; concurrent `authenticate()` calls share one login (one TAN).
+- **Automatic token refresh** — background task refreshes 120s before expiry; single-flight refresh, one coordinated refresh + retry on `401`; transient refresh failures are retried with backoff (safe: comdirect answers a reused refresh token with `invalid_grant`, verified live), then refreshes pause for everyone.
+- **Token persistence** — optional versioned token file bound to client id, user and API origin; atomic `0600` writes, locked against concurrent use.
+- **Explicit logout** — `logout()` revokes the tokens server-side and tells you whether the server confirmed it.
 - **Banking endpoints** — balances + transactions (incl. `>500` pagination helper).
 - **Brokerage endpoints** — depots, positions, depot transactions, orders, instrument lookup.
 - **Messages endpoints** — PostBox document list + binary download (PDF/HTML).
 - **Reports endpoint** — `allbalances` cross-product view (accounts, depots, cards, loans).
 - **Verified `remittanceInfo` parser** — 37/35-char windows, SEPA label extraction, whitespace normalization.
 - **Typed dataclasses** — `Account`, `AccountBalance`, `Transaction`, `Depot`, `DepotPosition`, `Order`, `Document`, `ProductBalance`, etc.
-- **Typed errors** — specific exceptions for auth / TAN timeout / 422 / 500 / account-not-found / network timeout.
+- **Typed errors** — library failures are raised as subclasses of `ComdirectAPIError` (rate limits with `retry_after`, transport problems, unexpected responses, structured `BusinessMessage`s). Programming errors such as invalid arguments raise `ValueError`.
+- **Privacy-aware** — model `repr()`s mask identifiers and hide names/IBAN/remittance text; exception texts carry no response values.
 - **Configurable TAN timing** — if your phone approval takes longer than 60s.
 
 ## Official references
@@ -42,10 +57,15 @@ comdirect REST API.
 ## Installation
 
 ```bash
-pip install comdirect-client
+# 0.2.0 is not on PyPI yet — install from Git:
+pip install "comdirect-client @ git+https://github.com/mcdax/comdirect-python-library.git"
+
+# Once 0.2.0 is released:
+pip install "comdirect-client>=0.2"
 ```
 
-Requires Python 3.9+. Sole runtime dependency is `httpx`.
+Requires Python 3.11+. Sole runtime dependency is `httpx` (0.27 or 0.28). The
+package ships type information (`py.typed`).
 
 For development:
 
@@ -80,8 +100,8 @@ async def main():
 
         balances = await client.get_account_balances()
         for b in balances:
-            print(f"{b.account.accountDisplayId} ({b.account.accountType.key}): "
-                  f"{b.balance.value} {b.balance.unit}")
+            kind = b.account.accountType.key if b.account else "?"
+            print(f"…{b.accountId[-4:]} ({kind}): {b.balance.value} {b.balance.unit}")
 
         if balances:
             txs = await client.get_transactions(balances[0].accountId, paging_count=20)
@@ -101,36 +121,46 @@ asyncio.run(main())
 
 ### Client construction
 
-```python
+<!-- signature:ComdirectClient -->
+```text
 ComdirectClient(
     client_id: str,
     client_secret: str,
     username: str,
     password: str,
-    *,
     base_url: str = "https://api.comdirect.de",
-    token_storage_path: str | None = None,
     reauth_callback: Callable[[str], None | Awaitable[None]] | None = None,
-    tan_status_callback: Callable[[str, dict], None] | None = None,
     token_refresh_threshold_seconds: int = 120,
     timeout_seconds: float = 30.0,
-    tan_timeout_seconds: int = 60,
+    token_storage_path: str | None = None,
+    *,
+    tan_status_callback: Callable[[str, dict], None | Awaitable[None]] | None = None,
+    tan_timeout_seconds: float = 60,
     tan_poll_interval_seconds: float = 1.0,
+    allow_insecure_http: bool = False,
+    http_client: httpx.AsyncClient | None = None,
 )
 ```
 
-- Use as an async context manager (`async with ComdirectClient(...) as client:`), or manage the lifecycle manually and call `await client.close()` on shutdown.
-- `token_storage_path` enables persistent login across process restarts. The file is written atomically with `0600` permissions.
-- `reauth_callback(reason)` is invoked when the background refresh fails. Sync or async.
-- `tan_status_callback(status, data)` fires at key points of the push-TAN poll — status is one of `"requested"`, `"pending"`, `"approved"`, `"timeout"`.
-- `tan_timeout_seconds` / `tan_poll_interval_seconds` let you widen the push-TAN wait window if users are slow to approve.
+The positional parameters are exactly those of 0.1.0; everything added later
+is keyword-only.
+
+- Use as an async context manager (`async with ComdirectClient(...) as client:`), or call `await client.close()` on shutdown.
+- `base_url` must be `https`. Plain `http` is only accepted with `allow_insecure_http=True` (local test servers). Polling links returned by the server are only followed if they are relative or point to the same origin.
+- `token_storage_path` enables persistent login across process restarts — see [Token management](#token-management).
+- `reauth_callback(reason)` runs (sync or async) when the stored refresh token was rejected and the tokens were dropped (`"token_refresh_failed"` / `"automatic_refresh_failed"`).
+- `tan_status_callback(status, data)` fires during push-TAN polling — status is one of `"requested"`, `"pending"`, `"approved"`, `"timeout"`. It may be sync or return an awaitable (e.g. an `async def`), which is awaited inline — keep it short, the login waits for it. Errors in it are logged and swallowed.
+- Timing parameters are validated: `token_refresh_threshold_seconds` 1–3600 (capped at half the token lifetime at runtime), `timeout_seconds` > 0, `tan_poll_interval_seconds` < `tan_timeout_seconds`. The TAN timeout is a hard deadline for the polling phase: a poll still running when it expires is cancelled, and an approval that arrives later is not accepted (`TANTimeoutError`) — also when a blocked event loop delays the deadline check. Steps 4b/5 after the approval use the normal `timeout_seconds`.
+- `http_client` lets you pass a pre-configured `httpx.AsyncClient` (proxies, custom transport); the client does not close it. Redirects are never followed.
 
 ### Authentication
 
 | Method | What it does |
 |---|---|
-| `await authenticate()` | Runs the full 5-step flow. Triggers push-TAN. Raises `AuthenticationError`, `TANTimeoutError`, `SessionActivationError`. Only push-TAN (`P_TAN_PUSH`) is supported headlessly; photo-TAN / SMS-TAN raise `AuthenticationError` with a clear message. |
-| `await refresh_token()` | Refreshes the access + refresh token pair. Called automatically by the background task. Returns `False` if the refresh fails (invokes the reauth callback). |
+| `await authenticate()` | Runs the full 5-step flow and triggers a push-TAN. Concurrent calls share one login. A failed login leaves existing tokens untouched and is never retried automatically (five unanswered TAN challenges lock the online banking access). `logout()` and `close()` cancel a running login: waiting callers then get `AuthenticationError` (logout) or `ClientClosedError` (close) — `CancelledError` only if the caller itself was cancelled; a login requested during `logout()` starts after it. Called from a reauth callback that was scheduled before a `logout()`, it raises `AuthenticationError` without contacting the server (a stale callback cannot undo a logout). Raises `AuthenticationError`, `TANTimeoutError`, `SessionActivationError`, plus `TransportError` / `RateLimitError` / `ServerError` for transport/server problems. Only push-TAN (`P_TAN_PUSH`) is supported headlessly: it is requested explicitly (verified against the live API); if comdirect still answers with another method, `AuthenticationError` asks you to set push-TAN as the preferred TAN method in the comdirect app (no polling). |
+| `await refresh_token()` | Refreshes the token pair now (transient failures are retried first, see below). Returns `False` if there is no refresh token, if it was rejected (tokens dropped, reauth callback runs), during a refresh pause, or on any other failure (tokens kept). Normally the background task does this for you. |
+| `await logout()` | Cancels a running login, the background task and running reauth callbacks, waits for a refresh already on the wire (at most `timeout_seconds` + 1 s, then it is aborted), refreshes an expired access token, revokes the tokens (`DELETE /oauth/revoke`) with a valid access token and deletes them locally, including the token file. Returns `True` only if the server confirmed with `200`/`204`; `False` (no valid access token, revoke failed or not confirmed) means the refresh token may still be valid server-side until it expires. Local state is cleared in every case (also on errors/cancellation); a token file that cannot be deleted raises `TokenStorageError`. A `close()` started meanwhile waits for the logout (refresh and revoke included). The next use needs a new TAN. Awaited inside the reauth callback it raises `RuntimeError` (see below). |
+| `await close()` | Lets a `logout()` that already began finish, stops background work, waits (at most `timeout_seconds` + 1 s) for a refresh already on the wire so a rotated token is saved (otherwise the refresh is aborted; if the server had processed it, the next start needs a new login), closes the HTTP client and releases the token-file lock. Concurrent calls wait for the same cleanup; cancelling a caller does not abort it (the file stays locked until it is done). Tokens are kept (memory and file) for the next start. Afterwards network operations (API calls, `authenticate()`, `refresh_token()`, `logout()`) raise `ClientClosedError`; `close()` stays a no-op. Awaited inside the reauth callback it raises `RuntimeError` (see below). |
 | `is_authenticated()` | True if tokens are loaded (even if expired — the refresh token may still be valid). |
 | `get_token_expiry()` | The current access token's expiry as a UTC-aware `datetime`. |
 | `register_reauth_callback(cb)` / `register_tan_status_callback(cb)` | Replace the callbacks after construction. |
@@ -140,23 +170,31 @@ ComdirectClient(
 ```python
 balances = await client.get_account_balances()
 
+account_id = balances[0].accountId
+
 txs = await client.get_transactions(
     account_id,
     transaction_state="BOOKED",           # BOOKED / NOTBOOKED / BOTH
     transaction_direction="DEBIT",        # CREDIT / DEBIT / CREDIT_AND_DEBIT
-    min_booking_date="2025-06-01",        # ISO date; also unlocks history > 6 months
-    max_booking_date="2025-12-31",        # ISO date
-    paging_count=500,                     # server cap is 500
-    paging_first=0,                       # > 0 requires transactionState="BOOKED"
+    paging_first=0,                       # > 0 requires transaction_state="BOOKED"
+    # keyword-only (new in 0.2.0):
+    min_booking_date="2025-06-01",        # ISO date or datetime.date; unlocks history > 6 months
+    max_booking_date="2025-12-31",
+    paging_count=500,                     # 1-500, default 500; None = server default (20)
 )
 
 all_booked = await client.fetch_all_booked_transactions(
     account_id,
     min_booking_date="2020-01-01",
 )
-# Walks paging-first in 500-sized chunks with transactionState=BOOKED.
-# This is the only way to retrieve > 500 transactions per account.
+# Pages with transactionState=BOOKED until paging.matches is reached,
+# advancing by the rows actually received, de-duplicating by reference and
+# stopping if the server stops making progress. This is the only way to get
+# more than 500 transactions per account.
 ```
+
+With `with_attributes=False`, `get_account_balances()` omits the account
+master data and `AccountBalance.account` is `None`.
 
 Full discussion of pagination rules (why `paging-first` requires `BOOKED`, why the default response is capped, how `matches` works) is in [`COMDIRECT_API.md`](COMDIRECT_API.md).
 
@@ -166,14 +204,25 @@ Full discussion of pagination rules (why `paging-first` requires `BOOKED`, why t
 depots = await client.get_depots()
 depot = depots[0]
 
-positions  = await client.get_depot_positions(depot.depotId)
-position   = await client.get_depot_position(depot.depotId, position.positionId)
-dtxs       = await client.get_depot_transactions(depot.depotId, min_booking_date="-30d")
-orders     = await client.get_depot_orders(depot.depotId,
-                                            min_creation_timestamp="2026-01-01T00:00:00,00")
-order      = await client.get_order(order_id)
-instrument = await client.get_instrument("US0378331005")  # WKN/ISIN/mnemonic/UUID
+positions = await client.get_depot_positions(depot.depotId)
+if positions:
+    position = await client.get_depot_position(depot.depotId, positions[0].positionId)
+
+dtxs = await client.get_depot_transactions(depot.depotId, isin="US0378331005",
+                                           min_booking_date="-30d")
+orders = await client.get_depot_orders(depot.depotId,
+                                       min_creation_timestamp="2026-01-01T00:00:00,00")
+if orders:
+    order = await client.get_order(orders[0].orderId)   # incl. executions and subOrders
+
+# WKN/ISIN/mnemonic/UUID; raises NotFoundError if nothing matches.
+instrument = await client.get_instrument("US0378331005", with_attributes="staticData")
 ```
+
+Filter names follow the Swagger (`isin`, `wkn`, ...). For depot transactions,
+`booking_status`, `transaction_direction`, `transaction_type`,
+`max_booking_date` and the transaction-value filters are only documented in
+the PDF and not verified live.
 
 Date/timestamp format conventions differ across brokerage endpoints — see the table in [`COMDIRECT_API.md`](COMDIRECT_API.md#brokerage-date--timestamp-filter-conventions).
 
@@ -182,7 +231,7 @@ Order write operations (place / modify / cancel / prevalidation / cost indicatio
 ### Messages / documents
 
 ```python
-docs = await client.get_documents(min_document_date="2025-01-01", paging_count=50)
+docs = await client.get_documents(paging_count=50)
 
 # Download one document (PDF or HTML) as bytes.
 content, mime_type = await client.get_document_content(docs[0].documentId)
@@ -194,6 +243,12 @@ if docs[0].documentMetaData and docs[0].documentMetaData.predocumentExists:
     )
 ```
 
+`min_document_date` / `max_document_date` are **experimental**: they are in
+neither the Swagger nor the PDF and were not verified against production.
+
+Only a `200` response whose `Content-Type` matches the `Accept` header is
+returned as a document; JSON bodies (`application/json`, `*+json`) always
+raise `ResponseFormatError`, even with `accept="*/*"`.
 The library sends `Accept: application/pdf, text/html` for document downloads. Sending `Accept: application/json` triggers `406 Not Acceptable` from the server — that's an API design choice, not a library bug (verified against production on 2026-04-16).
 
 ### Reports
@@ -206,26 +261,47 @@ all_balances = await client.get_all_balances()
 # index into balance yourself.
 
 for p in all_balances:
-    print(p.productType, p.productId, p.balance)
+    # repr(p) masks productId and hides the raw balance dict; print only
+    # what you need.
+    print(p.productType, f"…{p.productId[-4:]}")
 ```
 
 ---
 
 ## Data models
 
-All response bodies are parsed into dataclasses with `from_dict` classmethods. Monetary amounts use `Decimal`, dates use `datetime.date` (only for `Transaction.bookingDate`; everything else stays as ISO strings).
+All response bodies are parsed into dataclasses with `from_dict` classmethods. Monetary amounts use `Decimal`.
+Dates: fields the Swagger types as `DateString` are `datetime.date`
+(`Transaction.bookingDate`, `DepotTransaction.bookingDate`/`businessDate`,
+`Order.validity`); timestamps are `datetime` normalized to UTC
+(`tzinfo=timezone.utc`, offsets in the response are converted)
+(`Price.priceDateTime`, `DepotTransaction.settlementDate`,
+`Order.creationTimestamp`, `Execution.executionTimestamp`); unparseable values
+become `None`. `Transaction.valutaDate` stays the raw string as in 0.1.0
+because the Swagger warns it can be invalid (`2019-12-32`) — use
+`Transaction.valuta_date` for a parsed `date`. `Document.dateCreation` and
+`DocumentMetadata.dateRead` stay strings (format not specified).
+Brokerage models keep the full source dict in `.raw`, so attributes requested
+via `with-attr` are never lost. Items that do not match the expected shape
+(missing fields, invalid amounts) raise `ResponseFormatError`.
+
+`repr()` of the models masks identifiers (account/client/depot/order/document
+ids, IBANs, references, mandate ids) to their last four characters and hides
+names, remittance text (also `ParsedRemittance`), document names and raw
+report balances, so logging a model does not leak personal data. The
+attributes keep the full values.
 
 ### Banking
 
 - `Account` — master data (`accountId`, `accountDisplayId`, `currency`, `clientId`, `accountType: EnumText`, optional `iban`, `bic`, `creditLimit`)
-- `AccountBalance` — `accountId`, `account: Account`, `balance: AmountValue`, `balanceEUR`, `availableCashAmount`, `availableCashAmountEUR`
+- `AccountBalance` — `accountId`, `account: Account | None`, `balance: AmountValue`, `balanceEUR`, `availableCashAmount`, `availableCashAmountEUR`
 - `Transaction` — `bookingStatus`, `reference`, `valutaDate`, `newTransaction`, optional `amount`, `transactionType`, `remittanceInfo`, `bookingDate`, `remitter`, `debtor`, `creditor`, `endToEndReference`, `directDebitCreditorId`, `directDebitMandateId`
   - `.remittance_lines` — Buchungstext as rendered by the banking web UI (one entry per on-screen line)
   - `.remittance` — full `ParsedRemittance` with `buchungstext_lines`, `end_to_end_reference`, `mandate_reference`, `creditor_id` extracted from the SEPA labels embedded in `remittanceInfo`
 
 ### Brokerage
 
-- `Depot`, `DepotPosition`, `DepotTransaction`, `Order`, `Execution`, `Instrument`, `Price`
+- `Depot`, `DepotPosition`, `DepotTransaction`, `Order` (with `subOrders`), `Execution`, `Instrument` (with optional `staticData`, `orderDimensions`, `fundsDistribution`, `derivativeData`), `Price`
 
 ### Messages
 
@@ -263,7 +339,24 @@ Full rules (37 vs 35 char windows, whitespace collapse, SEPA label extraction, v
 
 ### Background refresh
 
-After `authenticate()` or on startup with restored tokens, a background task refreshes the access token ~120 seconds before expiry. You don't need to call `refresh_token()` yourself in normal usage.
+After `authenticate()`, after a successful refresh, and — for tokens restored
+from disk — when entering `async with` or making the first API call, a
+background task refreshes the access token ~120 seconds before expiry. You
+don't need to call `refresh_token()` yourself.
+
+Refresh behaviour:
+
+comdirect rotates the refresh token on every refresh and invalidates all older
+access tokens; a reused refresh token only gets `400 invalid_grant` and breaks
+nothing else (verified live, see `COMDIRECT_API.md` Step 6). The client builds
+on that:
+
+- **Single-flight**: concurrent requests that need a refresh share one refresh call. A refresh started for tokens that a login has replaced meanwhile never sends anything.
+- **401**: the request is repeated once after one coordinated refresh. A request that raced a refresh (its token was invalidated by it) is repeated with the new token without another refresh. A second `401` raises `TokenExpiredError` but keeps the tokens (a `401` can also mean a missing scope for that endpoint).
+- **Rejected refresh token** (`invalid_grant` or `invalid_token` with `400`/`401`; `401` without error code): tokens are dropped from memory and file, the reauth callback runs once, requests raise `TokenExpiredError`.
+- **Transient failures** (connection errors, timeouts, `5xx` incl. `503`, `408`, `429`, malformed or undecodable `200`): retried twice within the call with the same refresh token (backoff 1 s, 2 s; `Retry-After` honoured up to 30 s). If the lost attempt had been processed, the retry gets `invalid_grant` — the same end state as a rejected token; if not, it succeeds and saves a push-TAN.
+- **Pause**: when the retries are used up, and after other refused requests (`invalid_client`, `403`, ...), the tokens are kept and refreshes pause for every caller, including the background loop (`Retry-After` or exponential backoff 5 s → 60 s, at most 24 h). Requests that need a refresh meanwhile use the access token while it is valid, otherwise raise immediately (`RateLimitError` with the remaining `retry_after`, `TransportError`, `ServerError`, ...). The pause lives in memory only; a new token set (login) ends it.
+- The background task runs until `close()`/`logout()`. It waits for a new login after a rejected token and picks up new tokens (also from a login inside the reauth callback) and new expiry times immediately.
 
 ### Persistence
 
@@ -272,50 +365,107 @@ async with ComdirectClient(
     ...,
     token_storage_path="/secure/dir/comdirect_tokens.json",
 ) as client:
-    # On first run, triggers a TAN; afterwards, reuses the stored refresh
-    # token across restarts so you skip the TAN approval.
+    # First run: TAN. Later runs: the stored refresh token is reused.
     if not client.is_authenticated():
         await client.authenticate()
 ```
 
-The token file is JSON with three fields (`access_token`, `refresh_token`, `token_expiry`). Writes are atomic (temp file + `os.replace`) and the file is created with `0600` permissions from the first byte — even if you kill the process mid-write, you won't end up with a corrupt file or world-readable tokens.
+The token file (format version 2):
 
-On a failed refresh, the file is cleared automatically to prevent zombie-login states across restarts.
+- stores access token, refresh token, expiry and lifetime. Unknown fields are ignored. A `token_expiry` outside 1970–9000 makes the file unusable (warning, new login); a `token_lifetime` outside 1–86400 s is ignored.
+- is saved **best effort**: if writing fails, a warning is logged and the client keeps working in memory (worst case after a restart: one new login). Only `logout()` raises `TokenStorageError` when it cannot delete the file.
+- is **bound** to `client_id`, username and the API origin (stored as a SHA-256 digest). Files written for other credentials, other origins, or in the old unversioned 0.1.x format are ignored with an info log and the client asks for a new login, which then overwrites the file. **Upgrading from 0.1.x therefore needs one new TAN.**
+- is written **atomically and durably**: unique temp file in the same directory (`mkstemp`, mode `0600`), `fsync`, `os.replace`, then (best effort) `fsync` of the directory. A symlink at the target is replaced, never followed.
+- is **only read if safe** (POSIX): regular file, owned by the current user, no group/other permissions, not a symlink. Otherwise the file is ignored with a warning — not silently `chmod`-ed, because such a file may already have leaked; the following login rotates the tokens and rewrites the file with `0600`.
+- is **locked**: the client holds an exclusive `flock` on `<file>.lock` from construction until `close()`. A second client or process using the same file gets `TokenStorageLockedError`. Sharing one token file would make both refresh with the same single-use refresh token and invalidate each other's access tokens — use one file per process. On Windows (no `fcntl`) no lock is taken; do not share token files there.
+- is deleted by `logout()` and when the refresh token is rejected.
+- lives in a **trusted, private directory**: the path is made absolute once (the directory is resolved, a symlink at the file itself is not followed), so a later `chdir` does not matter. Use a directory only your user can write (e.g. `0700`) — whoever can write it can replace or delete the file between our checks. A FIFO or other special file at the token or lock path is rejected without blocking.
+
+Tokens are stored in plain text — encrypt the volume if your threat model needs it.
 
 ### Reauth callback
 
 ```python
 async def on_reauth(reason: str) -> None:
     # reason is one of:
-    #   "token_refresh_failed"        — explicit refresh call failed
-    #   "automatic_refresh_failed"    — background refresh task gave up
-    await notify_slack(f"comdirect reauth required: {reason}")
+    #   "token_refresh_failed"        — refresh during a request/refresh_token() was rejected
+    #   "automatic_refresh_failed"    — the background refresh was rejected
+    await notify_admin(f"comdirect reauth required: {reason}")
 
 async with ComdirectClient(..., reauth_callback=on_reauth) as client:
     ...
 ```
 
-Both sync and async callbacks are supported.
+The callback may be sync or return any awaitable. It runs once per rejected
+refresh token (after the tokens were dropped), in its own task and without any
+lock held: the failing request does not wait for it, and it may call
+`authenticate()` — tokens obtained that way are kept and the background
+refresh continues with them. It does not run for transient failures, during
+`logout()` or after `close()`. `logout()` and `close()` cancel running
+callbacks; a callback scheduled before a `logout()` that still calls
+`authenticate()` gets `AuthenticationError`. Awaiting `close()` or `logout()`
+inside the callback raises `RuntimeError` (both wait for the callback, so
+they would wait for themselves); schedule them instead, e.g.
+`asyncio.create_task(client.close())`.
 
 ---
 
 ## Error handling
 
-All exceptions inherit from `ComdirectAPIError`:
+Library failures are raised as subclasses of `ComdirectAPIError` (including `TokenStorageError`). Invalid arguments raise `ValueError`; cancellation (`asyncio.CancelledError`) and bugs in your own callbacks are not wrapped (callback errors are logged and swallowed). API errors carry `status_code` and `messages` (a list of `BusinessMessage`).
 
 | Exception | Raised when |
 |---|---|
-| `AuthenticationError` | Bad credentials, unsupported TAN type, any auth-flow HTTP error |
+| `AuthenticationError` | Bad credentials, unsupported TAN type, malformed or unexpected auth responses (including redirects) |
 | `TANTimeoutError` | Push-TAN not approved within `tan_timeout_seconds` |
-| `SessionActivationError` | PATCH session activation failed (usually wrong header format) |
-| `TokenExpiredError` | Access token expired AND refresh failed |
-| `NetworkTimeoutError` | `httpx.TimeoutException` on any request |
-| `AccountNotFoundError` | 404 on any banking / brokerage endpoint |
-| `ValidationError` | 422 from the API (bad parameter values, unsupported paging, etc.) |
-| `ServerError` | 500 from the API |
-| `TokenStorageError` | Token file missing, corrupt, unreadable or unwritable |
+| `SessionActivationError` | PATCH session activation failed |
+| `TokenExpiredError` | Not authenticated, refresh token rejected, `401` even after a refresh, or a refresh needed while `logout()` runs |
+| `ClientClosedError` | Network operations (API calls, `authenticate()`, `refresh_token()`, `logout()`) after `close()` began |
+| `TransportError` | Connection/protocol failure and every other `httpx` error (`request_sent` tells whether the server may have seen the request) |
+| `NetworkTimeoutError` | Timeout (subclass of `TransportError`) |
+| `RateLimitError` | `429`; `retry_after` holds the `Retry-After` delay in seconds (or `None`) |
+| `ResponseFormatError` | Unexpected status (`3xx`, unexpected `2xx`), content type or body shape, undecodable body (e.g. broken gzip), malformed items, or `fetch_all_booked_transactions` losing track of the pages |
+| `NotFoundError` | `404`, or an instrument lookup without result |
+| `AccountNotFoundError` | `404` on account endpoints (subclass of `NotFoundError`) |
+| `ValidationError` | `422` and other `4xx` on API calls (bad parameter values, unsupported paging, `406`, ...) |
+| `ServerError` | `5xx` |
+| `TokenStorageError` | Token file unreadable, corrupt or unwritable; `TokenStorageLockedError` if in use |
 
-The API returns structured `BusinessMessage` payloads on 422 errors (body + `x-http-response-info` header). Those are currently only surfaced via the exception message; see [`COMDIRECT_API.md`](COMDIRECT_API.md#businessmessage-error-format-pdf-14) for the full shape if you need to parse them yourself from a caught `ValidationError`.
+During login, `4xx` answers raise `AuthenticationError` (`SessionActivationError`
+for step 4b). For the token refresh, `invalid_grant` or `invalid_token` (with
+`400` or `401`) and `401` without code raise `TokenExpiredError`; other refused refresh
+requests such as `invalid_client` raise `AuthenticationError` and keep the
+tokens. Exception texts never contain response values: server-supplied OAuth
+codes, TAN types and content types are only shown if they are known constants.
+
+comdirect returns structured `BusinessMessage`s in the `x-http-response-info`
+header and/or the error body. They are parsed into `exc.messages`
+(`severity`, `key`, `message`, `origin`, `args`); branch on `key`
+(`exc.message_keys`). The exception text contains only the keys; `args` can
+echo request values and are left out of `str()`/`repr()`.
+
+```python
+from comdirect_client import ValidationError
+
+try:
+    await client.get_transactions(account_id, paging_count=500)
+except ValidationError as e:
+    if "paging.invalid" in e.message_keys:
+        ...
+```
+
+### Logging and privacy
+
+The library logs no passwords, secrets or tokens and masks identifiers
+(account ids, TAN challenge ids) to their last four characters. **httpx itself
+logs every request URL — including account ids — at `INFO`.** Silence it in
+production:
+
+```python
+import logging
+
+logging.getLogger("httpx").setLevel(logging.WARNING)
+```
 
 ---
 
@@ -327,31 +477,38 @@ Keep one `ComdirectClient` alive for the lifetime of your application. Destroyin
 
 ```python
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
+
+from fastapi import FastAPI, Request
 from comdirect_client import ComdirectClient
 
-client: ComdirectClient | None = None
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global client
-    client = ComdirectClient(
+    # async with closes the client (background task, HTTP client, token-file
+    # lock) on shutdown and also when the login below fails.
+    async with ComdirectClient(
         client_id=settings.COMDIRECT_CLIENT_ID,
         client_secret=settings.COMDIRECT_CLIENT_SECRET,
         username=settings.COMDIRECT_USERNAME,
         password=settings.COMDIRECT_PASSWORD,
         token_storage_path="/app/data/comdirect_tokens.json",
-    )
-    if not client.is_authenticated():
-        await client.authenticate()
-    yield
-    await client.close()
+    ) as client:
+        if not client.is_authenticated():
+            await client.authenticate()
+        app.state.comdirect = client
+        yield
+
 
 app = FastAPI(lifespan=lifespan)
 
+
 @app.get("/balances")
-async def balances():
-    return await client.get_account_balances()
+async def balances(request: Request):
+    client: ComdirectClient = request.app.state.comdirect
+    return [
+        {"account": f"…{b.accountId[-4:]}", "balance": str(b.balance.value)}
+        for b in await client.get_account_balances()
+    ]
 ```
 
 ### Long-running daemon
@@ -378,16 +535,23 @@ asyncio.run(main())
 ## Running tests
 
 ```bash
-poetry install --with dev
-poetry run pytest
+poetry install
+poetry run pytest --cov            # fails below 85 % coverage
 poetry run mypy comdirect_client
 poetry run black --check comdirect_client tests examples
 poetry run ruff check comdirect_client tests examples
 ```
 
-96 unit tests covering auth state, token refresh, token storage, API parameter building, error mapping, remittance parsing with real captured samples, and the brokerage/messages/reports data classes. CI runs them on Python 3.9/3.10/3.11/3.12.
+The suite runs fully offline: `tests/conftest.py` contains a stateful fake of
+the comdirect API (OAuth, session/TAN, read endpoints) that drives the real
+client through `httpx.MockTransport` — complete logins, `401`/`429`/`5xx`,
+token rotation, concurrent requests, restarts with a token file, multi-page
+transaction lists. All fixture data is synthetic. README code blocks and the
+example script are checked by `tests/test_docs.py`. CI runs on Python
+3.11–3.14 and also installs the built wheel in a clean environment.
 
-Live testing against the real comdirect API needs credentials in the environment (see the `test.sh` template). A full read-only validation run was recorded in the commit history and re-executed on every significant change.
+There is no live test against the real API in this repository; such runs
+need real credentials and trigger push-TANs, so they are done manually.
 
 ---
 
@@ -397,18 +561,21 @@ Live testing against the real comdirect API needs credentials in the environment
 comdirect_client/
 ├── __init__.py             — public exports
 ├── client.py               — ComdirectClient (facade + state + background refresh)
-├── http_api.py             — low-level HTTP per endpoint (one function each)
+├── http_api.py             — HTTP layer: sending, status/shape validation, OAuth + session calls
 ├── auth_flow.py            — the 5-step auth as a plain async function
 ├── remittance.py           — verified 37/35-char remittanceInfo parser
 ├── models.py               — banking data classes + common types
 ├── models_brokerage.py     — Depot, DepotPosition, DepotTransaction, Order, ...
 ├── models_messages.py      — Document, DocumentMetadata
 ├── models_reports.py       — ProductBalance
-├── token_storage.py        — atomic JSON token file
-└── exceptions.py           — typed errors
+├── token_storage.py        — versioned, bound, locked token file
+├── exceptions.py           — typed errors + BusinessMessage
+├── _redact.py              — masking helpers for logs
+└── py.typed                — PEP 561 marker
 
-tests/                      — 96 unit tests (no network)
-examples/basic_usage.py     — end-to-end demo with real auth
+tests/                      — offline test suite against a simulated API
+examples/basic_usage.py     — end-to-end demo with real auth (data-minimal output)
+CHANGELOG.md                — release notes
 COMDIRECT_API.md            — verified API notes, pitfalls, remittance spec
 ```
 

@@ -1,270 +1,141 @@
 #!/usr/bin/env python3
-"""Basic usage example for the Comdirect API client.
+"""Basic usage example for the comdirect API client.
 
-This example demonstrates:
-1. Client initialization with token persistence
-2. Authentication with TAN challenge (only needed on first run)
-3. Fetching account balances
-4. Fetching ALL transactions across ALL accounts
-5. Automatic token refresh
-6. Reauth callback handling
-7. Exporting all transactions to JSON file
+Shows the recommended lifecycle:
+
+1. Client with token persistence (the TAN is only needed on the first run)
+2. Login via push-TAN when no usable tokens are stored
+3. Account balances (account numbers are masked in the output)
+4. Every booked transaction of one account via ``fetch_all_booked_transactions``
+5. Optional JSON export — only with ``--export PATH``; the file is created
+   with mode 0600 and never overwrites an existing file
+
+Credentials come from the environment (see ``.env.example``)::
+
+    COMDIRECT_CLIENT_ID=... COMDIRECT_CLIENT_SECRET=... \\
+    COMDIRECT_USERNAME=... COMDIRECT_PASSWORD=... \\
+    python examples/basic_usage.py [--export transactions.json]
+
+The output contains amounts and booking texts. Treat it as confidential.
 """
 
+import argparse
 import asyncio
 import json
 import logging
 import os
-from datetime import datetime, timezone
+import sys
 from pathlib import Path
+from typing import Any
 
-from comdirect_client.client import ComdirectClient
+from comdirect_client import ComdirectAPIError, ComdirectClient, Transaction
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+# httpx logs every request URL (including account ids) at INFO level.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logger = logging.getLogger("example")
+
+REQUIRED_ENV = [
+    "COMDIRECT_CLIENT_ID",
+    "COMDIRECT_CLIENT_SECRET",
+    "COMDIRECT_USERNAME",
+    "COMDIRECT_PASSWORD",
+]
 
 
-# Configure logging to see what's happening
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-)
-
-logger = logging.getLogger(__name__)
+def masked(value: str) -> str:
+    """Show only the last four characters of an identifier."""
+    return f"…{value[-4:]}" if len(value) > 4 else "…"
 
 
-def write_transactions_to_json(transactions, filename="transactions.json"):
-    """Write transactions to a JSON file.
-
-    Args:
-        transactions: List of transaction objects
-        filename: Output JSON filename
-    """
-    output_path = Path(filename)
-
-    # Convert transactions to JSON-serializable format
-    transactions_data = []
-    for tx in transactions:
-        tx_dict = {
-            "bookingStatus": tx.bookingStatus,
-            "reference": tx.reference,
-            "valutaDate": str(tx.valutaDate) if tx.valutaDate else None,
-            "newTransaction": tx.newTransaction,
-            "bookingDate": str(tx.bookingDate) if tx.bookingDate else None,
-            "remittanceLines": tx.remittance_lines,  # Parsed lines with markers stripped
-            "amount": {
-                "value": str(tx.amount.value) if tx.amount else None,
-                "unit": tx.amount.unit if tx.amount else None,
-            },
-            "transactionType": tx.transactionType.text if tx.transactionType else None,
-            "remitter": tx.remitter,
-            "debtor": tx.debtor,
-            "creditor": tx.creditor,
+def export_transactions(transactions: list[Transaction], path: Path) -> None:
+    """Write transactions as JSON to a new file with mode 0600."""
+    rows: list[dict[str, Any]] = [
+        {
+            "bookingDate": tx.bookingDate.isoformat() if tx.bookingDate else None,
+            "valutaDate": tx.valutaDate,
+            "amount": str(tx.amount.value) if tx.amount else None,
+            "currency": tx.amount.unit if tx.amount else None,
+            "type": tx.transactionType.key if tx.transactionType else None,
+            "text": tx.remittance_lines,
         }
-        transactions_data.append(tx_dict)
-
-    # Write to JSON file
-    with open(output_path, "w") as f:
-        json.dump(transactions_data, f, indent=2, default=str)
-
-    logger.info(f"✅ Wrote {len(transactions_data)} transactions to {output_path}")
-
-
-def reauth_callback(reason: str):
-    """Callback invoked when reauthentication is required.
-
-    Args:
-        reason: Reason why reauth is needed (e.g., "token_refresh_failed")
-    """
-    logger.warning(f"⚠️  Reauthentication required! Reason: {reason}")
-    logger.info("You should restart the authentication flow")
-    # In a real application, you might:
-    # - Send a notification to the user
-    # - Trigger a new authentication flow
-    # - Store a flag in the database
+        for tx in transactions
+    ]
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(rows, f, indent=2, ensure_ascii=False)
+    logger.info("Exported %d transactions to %s (mode 0600)", len(rows), path)
 
 
-async def main():
-    """Main example function."""
+def on_reauth(reason: str) -> None:
+    logger.warning("Re-authentication required (%s) — run the example again", reason)
 
-    # Get credentials from environment variables
-    client_id = os.getenv("COMDIRECT_CLIENT_ID")
-    client_secret = os.getenv("COMDIRECT_CLIENT_SECRET")
-    username = os.getenv("COMDIRECT_USERNAME")
-    password = os.getenv("COMDIRECT_PASSWORD")
 
-    if not all([client_id, client_secret, username, password]):
-        logger.error("Missing required environment variables:")
-        logger.error("  COMDIRECT_CLIENT_ID")
-        logger.error("  COMDIRECT_CLIENT_SECRET")
-        logger.error("  COMDIRECT_USERNAME")
-        logger.error("  COMDIRECT_PASSWORD")
-        return
+async def main(export_path: Path | None) -> int:
+    missing = [name for name in REQUIRED_ENV if not os.environ.get(name)]
+    if missing:
+        logger.error("Missing environment variables: %s", ", ".join(missing))
+        return 2
 
-    # Initialize client with async context manager
+    token_dir = Path.home() / ".config" / "comdirect-client"
+    token_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+
     async with ComdirectClient(
-        client_id=client_id,
-        client_secret=client_secret,
-        username=username,
-        password=password,
-        base_url="https://api.comdirect.de",  # Production API
-        reauth_callback=reauth_callback,  # Optional callback
-        token_refresh_threshold_seconds=120,  # Refresh 2 minutes before expiry
-        token_storage_path=os.path.expanduser("~/.comdirect_tokens.json"),  # Persist tokens
+        client_id=os.environ["COMDIRECT_CLIENT_ID"],
+        client_secret=os.environ["COMDIRECT_CLIENT_SECRET"],
+        username=os.environ["COMDIRECT_USERNAME"],
+        password=os.environ["COMDIRECT_PASSWORD"],
+        reauth_callback=on_reauth,
+        token_storage_path=str(token_dir / "tokens.json"),
     ) as client:
-        logger.info("=" * 60)
-        logger.info("Step 1: Authentication")
-        logger.info("=" * 60)
-
-        # Check if we already have valid tokens from storage
         if client.is_authenticated():
-            logger.info("✅ Using existing tokens from storage")
-            expiry = client.get_token_expiry()
-            if expiry:
-                logger.info(f"Token expires at: {expiry.strftime('%Y-%m-%d %H:%M:%S')}")
-                logger.info(
-                    f"Token valid for: {(expiry - datetime.now(timezone.utc)).total_seconds():.0f} seconds"
-                )
+            logger.info("Using stored tokens")
         else:
-            try:
-                # Perform full authentication (Steps 1-5)
-                logger.info("No valid tokens found, starting authentication flow...")
-                await client.authenticate()
+            logger.info("No usable tokens — approve the push-TAN on your phone")
+            await client.authenticate()
 
-                logger.info("✅ Authentication successful!")
-
-                # Check token expiry
-                expiry = client.get_token_expiry()
-                if expiry:
-                    logger.info(f"Token expires at: {expiry.strftime('%Y-%m-%d %H:%M:%S')}")
-                    logger.info(
-                        f"Token valid for: {(expiry - datetime.now(timezone.utc)).total_seconds():.0f} seconds"
-                    )
-
-            except Exception as e:
-                logger.error(f"❌ Authentication failed: {e}")
-                return
-
-        # Wait a bit to demonstrate the authentication is complete
-        await asyncio.sleep(2)
-
-        logger.info("")
-        logger.info("=" * 60)
-        logger.info("Step 2: Fetch Account Balances")
-        logger.info("=" * 60)
-
-        try:
-            balances = await client.get_account_balances()
-
-            logger.info(f"✅ Found {len(balances)} accounts:")
-            for balance in balances:
-                logger.info(f"\n  Account: {balance.account.accountDisplayId}")
-                logger.info(f"    Type: {balance.account.accountType.text}")
-                logger.info(f"    Balance: {balance.balance.value} {balance.balance.unit}")
-                logger.info(
-                    f"    Available: {balance.availableCashAmount.value} {balance.availableCashAmount.unit}"
-                )
-
-        except Exception as e:
-            logger.error(f"❌ Failed to fetch balances: {e}")
-            return
-
-        # Wait a bit
-        await asyncio.sleep(2)
-
-        logger.info("")
-        logger.info("=" * 60)
-        logger.info("Step 3: Fetch ALL Transactions")
-        logger.info("=" * 60)
-
-        if balances:
-            # Fetch all transactions from ALL accounts
-            all_transactions = []
-
-            for account in balances:
-                account_id = account.accountId
-                account_display = account.account.accountDisplayId
-
-                try:
-                    logger.info(f"\n📊 Fetching ALL transactions for account: {account_display}")
-
-                    # Fetch ALL transactions for this account (up to 500 most recent)
-                    transactions = await client.get_transactions(
-                        account_id=account_id,
-                        # transaction_state="BOOKED",  # Optional: filter by booking state
-                        # transaction_direction="DEBIT",  # Optional: filter by direction (CREDIT/DEBIT/CREDIT_AND_DEBIT)
-                    )
-
-                    all_transactions.extend(transactions)
-                    logger.info(
-                        f"   ✅ Found {len(transactions)} transactions (max 500 per account)"
-                    )
-
-                except Exception as e:
-                    logger.error(f"❌ Failed to fetch transactions for {account_display}: {e}")
-
-            logger.info("")
-            logger.info("=" * 60)
-            logger.info(f"✅ TOTAL TRANSACTIONS ACROSS ALL ACCOUNTS: {len(all_transactions)}")
-            logger.info("=" * 60)
-
-            if all_transactions:
-                # Display first 10 transactions
-                logger.info("\nShowing first 10 transactions:")
-                for i, tx in enumerate(all_transactions[:10]):
-                    logger.info(f"\n  Transaction {i + 1}:")
-                    logger.info(f"    Date: {tx.bookingDate or 'N/A'}")
-                    if tx.amount:
-                        logger.info(f"    Amount: {tx.amount.value} {tx.amount.unit}")
-                    else:
-                        logger.info("    Amount: N/A")
-                    if tx.transactionType:
-                        logger.info(f"    Type: {tx.transactionType.text}")
-                    else:
-                        logger.info("    Type: N/A")
-                    text = " | ".join(tx.remittance_lines) if tx.remittance_lines else "N/A"
-                    logger.info(f"    Text: {text[:50]}...")
-
-                if len(all_transactions) > 10:
-                    logger.info(f"\n  ... and {len(all_transactions) - 10} more transactions")
-
-                # Write all transactions to JSON file
-                write_transactions_to_json(all_transactions, "transactions.json")
-
-        logger.info("")
-        logger.info("=" * 60)
-        logger.info("Step 4: Demonstrate Automatic Token Refresh")
-        logger.info("=" * 60)
-
-        logger.info("The client automatically refreshes tokens in the background.")
-        logger.info("Tokens are refreshed 120 seconds before expiration.")
-        logger.info("You can continue making API calls without worrying about token expiry.")
-
-        # Demonstrate get_transactions, which now fetches up to 500 transactions
-        if balances:
-            first_account = balances[0]
-            account_id = first_account.accountId
-            account_display = first_account.account.accountDisplayId
-
+        balances = await client.get_account_balances()
+        for b in balances:
+            kind = b.account.accountType.key if b.account else "?"
             logger.info(
-                "\n================ get_transactions() demonstration (fetch-all) ================"
+                "Account %s (%s): %s %s",
+                masked(b.accountId),
+                kind,
+                b.balance.value,
+                b.balance.unit,
+            )
+        if not balances:
+            return 0
+
+        account_id = balances[0].accountId
+        transactions = await client.fetch_all_booked_transactions(
+            account_id, min_booking_date="2020-01-01"
+        )
+        logger.info("Account %s: %d booked transactions", masked(account_id), len(transactions))
+        for tx in transactions[:5]:
+            amount = f"{tx.amount.value} {tx.amount.unit}" if tx.amount else "n/a"
+            logger.info(
+                "  %s %15s  %s", tx.bookingDate, amount, " / ".join(tx.remittance_lines[:1])
             )
 
-            try:
-                logger.info(f"Calling get_transactions() for {account_display}")
-                tx_all = await client.get_transactions(account_id=account_id)
-                logger.info(f"get_transactions() returned {len(tx_all)} transactions (max 500)")
-            except Exception as e:
-                logger.error(f"get_transactions() error: {e}")
-
-        logger.info("\nKeeping client alive for 10 seconds...")
-        logger.info("(In production, the background task runs continuously)")
-        await asyncio.sleep(10)
-
-        logger.info("✅ Done! The client will clean up on exit.")
+        if export_path is not None:
+            export_transactions(transactions, export_path)
+    return 0
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--export",
+        type=Path,
+        metavar="PATH",
+        help="write all booked transactions of the first account to a new JSON file (0600)",
+    )
+    args = parser.parse_args()
     try:
-        asyncio.run(main())
+        sys.exit(asyncio.run(main(args.export)))
+    except ComdirectAPIError as e:
+        logger.error("comdirect API error: %s", e)
+        sys.exit(1)
     except KeyboardInterrupt:
-        logger.info("\n👋 Interrupted by user")
-    except Exception as e:
-        logger.error(f"❌ Unexpected error: {e}", exc_info=True)
+        sys.exit(130)

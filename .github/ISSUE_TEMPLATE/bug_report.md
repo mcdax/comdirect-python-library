@@ -22,7 +22,7 @@ What you expected to happen.
 What actually happened instead.
 
 ## Environment
-- Python version: (e.g., 3.9, 3.10, 3.11)
+- Python version: (e.g., 3.11, 3.12, 3.13)
 - OS: (Linux, macOS, Windows)
 - Library version: (e.g., 0.1.0)
 

@@ -1,55 +1,186 @@
-"""Custom exceptions for the Comdirect API client."""
+"""Exception hierarchy for the comdirect client.
+
+Every exception raised by this library derives from :class:`ComdirectAPIError`
+(including :class:`TokenStorageError`), so ``except ComdirectAPIError`` is a
+complete catch-all for library failures.
+
+::
+
+    ComdirectAPIError
+    ├── AuthenticationError
+    ├── TANTimeoutError
+    ├── SessionActivationError
+    ├── TokenExpiredError
+    ├── ClientClosedError
+    ├── TransportError
+    │   └── NetworkTimeoutError
+    ├── RateLimitError
+    ├── ResponseFormatError
+    ├── NotFoundError
+    │   └── AccountNotFoundError
+    ├── ValidationError
+    ├── ServerError
+    └── TokenStorageError
+        └── TokenStorageLockedError
+
+API errors carry the HTTP ``status_code`` (if there was a response) and the
+structured :class:`BusinessMessage` entries comdirect returned in the
+``x-http-response-info`` header or the error body.
+"""
+
+from dataclasses import dataclass, field
+from typing import Any
+
+
+@dataclass(frozen=True)
+class BusinessMessage:
+    """One entry of comdirect's ``BusinessMessage`` error format (PDF §1.4).
+
+    ``key`` is the stable, machine-readable identifier — branch on it.
+    ``message`` is the (usually German) message *template* with ``{0}``
+    placeholders. ``args`` holds the placeholder values; they can echo request
+    values back, so they are excluded from ``repr()`` and from exception
+    messages to keep them out of logs.
+    """
+
+    severity: str
+    key: str
+    message: str = ""
+    origin: tuple[str, ...] = ()
+    args: dict[str, Any] = field(default_factory=dict, repr=False, compare=False, hash=False)
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "BusinessMessage | None":
+        """Build from an API dict. Returns ``None`` for malformed entries."""
+        if not isinstance(data, dict):
+            return None
+        key = data.get("key")
+        if not isinstance(key, str) or not key:
+            return None
+        severity = data.get("severity")
+        message = data.get("message")
+        origin = data.get("origin")
+        args = data.get("args")
+        return cls(
+            severity=severity if isinstance(severity, str) else "",
+            key=key,
+            message=message if isinstance(message, str) else "",
+            origin=tuple(str(o) for o in origin) if isinstance(origin, list) else (),
+            args=dict(args) if isinstance(args, dict) else {},
+        )
 
 
 class ComdirectAPIError(Exception):
-    """Base exception for all Comdirect API errors."""
+    """Base exception for all errors raised by this library."""
 
-    pass
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        status_code: int | None = None,
+        messages: list[BusinessMessage] | None = None,
+    ) -> None:
+        self.status_code = status_code
+        self.messages: list[BusinessMessage] = list(messages or [])
+        if self.messages:
+            keys = ", ".join(m.key for m in self.messages)
+            message = f"{message} [{keys}]" if message else f"[{keys}]"
+        super().__init__(message)
+
+    @property
+    def message_keys(self) -> list[str]:
+        """The ``key`` of every attached :class:`BusinessMessage`."""
+        return [m.key for m in self.messages]
 
 
 class AuthenticationError(ComdirectAPIError):
-    """Raised when authentication fails."""
-
-    pass
+    """Authentication failed (bad credentials, unexpected auth response, ...)."""
 
 
 class TANTimeoutError(ComdirectAPIError):
-    """Raised when TAN approval times out."""
-
-    pass
+    """The push-TAN was not approved within the configured timeout."""
 
 
 class SessionActivationError(ComdirectAPIError):
-    """Raised when session activation fails."""
-
-    pass
+    """Activating the session-TAN (step 4b) failed."""
 
 
 class TokenExpiredError(ComdirectAPIError):
-    """Raised when the access token has expired."""
-
-    pass
-
-
-class NetworkTimeoutError(ComdirectAPIError):
-    """Raised when a network request times out."""
-
-    pass
+    """No usable access token: not authenticated, refresh token rejected, or
+    the API kept answering ``401`` after a refresh."""
 
 
-class AccountNotFoundError(ComdirectAPIError):
-    """Raised when an account is not found."""
+class ClientClosedError(ComdirectAPIError):
+    """The client was closed with :meth:`ComdirectClient.close`."""
 
-    pass
+
+class TransportError(ComdirectAPIError):
+    """The request could not be completed at the transport level
+    (connection refused, TLS failure, protocol error, ...).
+
+    ``request_sent`` is ``False`` only when the failure happened before the
+    request could reach the server (connect error / connect or pool timeout).
+    When it is ``True`` the server may have processed the request.
+    """
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        request_sent: bool = True,
+        status_code: int | None = None,
+        messages: list[BusinessMessage] | None = None,
+    ) -> None:
+        super().__init__(message, status_code=status_code, messages=messages)
+        self.request_sent = request_sent
+
+
+class NetworkTimeoutError(TransportError):
+    """A request timed out."""
+
+
+class RateLimitError(ComdirectAPIError):
+    """The API answered ``429 Too Many Requests``.
+
+    ``retry_after`` is the delay in seconds from the ``Retry-After`` header,
+    or ``None`` if the server did not send a usable value.
+    """
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        retry_after: float | None = None,
+        status_code: int | None = 429,
+        messages: list[BusinessMessage] | None = None,
+    ) -> None:
+        super().__init__(message, status_code=status_code, messages=messages)
+        self.retry_after = retry_after
+
+
+class ResponseFormatError(ComdirectAPIError):
+    """The API answered with an unexpected status, content type or body shape."""
+
+
+class NotFoundError(ComdirectAPIError):
+    """The requested resource does not exist (``404`` or an empty lookup)."""
+
+
+class AccountNotFoundError(NotFoundError):
+    """The requested account does not exist (``404`` on account endpoints)."""
 
 
 class ValidationError(ComdirectAPIError):
-    """Raised when API returns 422 Unprocessable Entity (validation error)."""
-
-    pass
+    """The API rejected the request parameters (``422`` / other ``4xx``)."""
 
 
 class ServerError(ComdirectAPIError):
-    """Raised when API returns 500 Internal Server Error."""
+    """The API answered with a ``5xx`` status."""
 
-    pass
+
+class TokenStorageError(ComdirectAPIError):
+    """Reading, writing or locking the token file failed."""
+
+
+class TokenStorageLockedError(TokenStorageError):
+    """The token file is in use by another client instance or process."""
