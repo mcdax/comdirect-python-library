@@ -63,15 +63,15 @@ class TestDepotPosition:
                 "instrument": {
                     "instrumentId": "I1",
                     "wkn": "A2N9D9",
-                    "isin": "US0378331005",
-                    "name": "Apple Inc.",
+                    "isin": "US0000000001",
+                    "name": "Synthetic Inc.",
                 },
             }
         )
         assert pos.wkn == "A2N9D9"
         assert pos.quantity is not None and pos.quantity.value == Decimal("10")
         assert pos.currentPrice is not None and pos.currentPrice.price.value == Decimal("123.45")
-        assert pos.instrument is not None and pos.instrument.isin == "US0378331005"
+        assert pos.instrument is not None and pos.instrument.isin == "US0000000001"
 
 
 class TestOrder:
@@ -114,11 +114,11 @@ class TestInstrument:
             {
                 "instrumentId": "I1",
                 "wkn": "A2N9D9",
-                "isin": "US0378331005",
-                "name": "Apple Inc.",
+                "isin": "US0000000001",
+                "name": "Synthetic Inc.",
             }
         )
-        assert inst.isin == "US0378331005"
+        assert inst.isin == "US0000000001"
 
 
 class TestDepotTransaction:
@@ -183,3 +183,68 @@ class TestProductBalance:
         assert pb.productType == "ACCOUNT"
         # Raw dict preserved; caller branches on productType.
         assert pb.balance == {"value": "1000.00", "unit": "EUR"}
+
+
+class TestTypedDatesAndExtras:
+    def test_depot_transaction_dates(self) -> None:
+        from datetime import date, datetime, timezone
+
+        tx = DepotTransaction.from_dict(
+            {
+                "transactionId": "T1",
+                "bookingDate": "2026-04-01",
+                "businessDate": {"date": "2026-03-31"},
+                "settlementDate": "2026-04-03T00:00:00Z",
+                "fxRate": {"rate": "1.08"},
+            }
+        )
+        assert tx.bookingDate == date(2026, 4, 1)
+        assert tx.businessDate == date(2026, 3, 31)
+        assert tx.settlementDate == datetime(2026, 4, 3, tzinfo=timezone.utc)
+        assert tx.fxRate == {"rate": "1.08"}
+        assert tx.raw["transactionId"] == "T1"
+        assert "raw" not in repr(tx)
+
+    def test_order_keeps_sub_orders_and_extras(self) -> None:
+        from datetime import date
+
+        order = Order.from_dict(
+            {
+                "orderId": "O1",
+                "validity": "2026-12-31",
+                "bestEx": True,
+                "trailingLimitDistAbs": {"value": "1.00", "unit": "EUR"},
+                "subOrders": [{"orderId": "O1-1", "legNumber": 1}],
+                "instrument": {"instrumentId": "I1"},
+                "unknownFutureField": 42,
+            }
+        )
+        assert order.validity == date(2026, 12, 31)
+        assert order.bestEx is True
+        assert order.subOrders[0].orderId == "O1-1" and order.subOrders[0].legNumber == 1
+        assert order.instrument is not None and order.instrument.instrumentId == "I1"
+        assert order.raw["unknownFutureField"] == 42
+
+    def test_instrument_extra_attributes(self) -> None:
+        inst = Instrument.from_dict(
+            {
+                "instrumentId": "I1",
+                "staticData": {"currency": "EUR"},
+                "derivativeData": {"expiryDate": "2027-01-01"},
+                "fundsDistribution": None,
+            }
+        )
+        assert inst.staticData == {"currency": "EUR"}
+        assert inst.derivativeData == {"expiryDate": "2027-01-01"}
+        assert inst.fundsDistribution is None
+
+    def test_position_prev_day(self) -> None:
+        pos = DepotPosition.from_dict(
+            {
+                "depotId": "D1",
+                "positionId": "P1",
+                "prevDayPrice": {"price": {"value": "1.00", "unit": "EUR"}},
+                "prevDayValue": {"value": "10.00", "unit": "EUR"},
+            }
+        )
+        assert pos.prevDayPrice is not None and pos.prevDayValue is not None

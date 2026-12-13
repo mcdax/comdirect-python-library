@@ -1,7 +1,9 @@
 """Data model tests - type structures and parsing."""
 
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal
+
+import pytest
 
 from comdirect_client.models import (
     Account,
@@ -10,6 +12,8 @@ from comdirect_client.models import (
     AmountValue,
     EnumText,
     Transaction,
+    parse_api_date,
+    parse_api_timestamp,
 )
 
 
@@ -63,13 +67,13 @@ class TestAccountInformationModel:
         """Test creating AccountInformation from dict."""
         data = {
             "holderName": "John Doe",
-            "iban": "DE89370400440532013000",
+            "iban": "9999999999",
             "bic": "COBADEFFXXX",
         }
         info = AccountInformation.from_dict(data)
 
         assert info.holderName == "John Doe"
-        assert info.iban == "DE89370400440532013000"
+        assert info.iban == "9999999999"
         assert info.bic == "COBADEFFXXX"
 
     def test_account_information_with_null_iban(self):
@@ -91,7 +95,7 @@ class TestAccountModel:
         """Test creating Account from dict."""
         data = {
             "accountId": "test_account_id",
-            "accountDisplayId": "DE89370400440532013000",
+            "accountDisplayId": "9999999999",
             "currency": "EUR",
             "clientId": "test_client_id",
             "accountType": {"key": "GIRO", "text": "Girokonto"},
@@ -99,7 +103,7 @@ class TestAccountModel:
         account = Account.from_dict(data)
 
         assert account.accountId == "test_account_id"
-        assert account.accountDisplayId == "DE89370400440532013000"
+        assert account.accountDisplayId == "9999999999"
         assert account.currency == "EUR"
         assert account.clientId == "test_client_id"
         assert account.accountType.key == "GIRO"
@@ -109,17 +113,17 @@ class TestAccountModel:
         """Test Account with optional fields."""
         data = {
             "accountId": "test_account_id",
-            "accountDisplayId": "DE89370400440532013000",
+            "accountDisplayId": "9999999999",
             "currency": "EUR",
             "clientId": "test_client_id",
             "accountType": {"key": "GIRO", "text": "Girokonto"},
-            "iban": "DE89370400440532013000",
+            "iban": "9999999999",
             "bic": "COBADEFFXXX",
             "creditLimit": {"value": "10000.00", "unit": "EUR"},
         }
         account = Account.from_dict(data)
 
-        assert account.iban == "DE89370400440532013000"
+        assert account.iban == "9999999999"
         assert account.bic == "COBADEFFXXX"
         assert account.creditLimit.value == Decimal("10000.00")
 
@@ -133,7 +137,7 @@ class TestAccountBalanceModel:
             "accountId": "test_account_id",
             "account": {
                 "accountId": "test_account_id",
-                "accountDisplayId": "DE89370400440532013000",
+                "accountDisplayId": "9999999999",
                 "currency": "EUR",
                 "clientId": "test_client_id",
                 "accountType": {"key": "GIRO", "text": "Girokonto"},
@@ -147,7 +151,7 @@ class TestAccountBalanceModel:
 
         assert balance.accountId == "test_account_id"
         assert balance.balance.value == Decimal("1000.50")
-        assert balance.account.accountDisplayId == "DE89370400440532013000"
+        assert balance.account.accountDisplayId == "9999999999"
 
 
 class TestTransactionModel:
@@ -199,14 +203,14 @@ class TestTransactionModel:
             "newTransaction": False,
             "debtor": {
                 "holderName": "John Doe",
-                "iban": "DE89370400440532013000",
+                "iban": "9999999999",
             },
         }
         transaction = Transaction.from_dict(data)
 
         assert transaction.debtor is not None
         assert transaction.debtor.holderName == "John Doe"
-        assert transaction.debtor.iban == "DE89370400440532013000"
+        assert transaction.debtor.iban == "9999999999"
 
     def test_transaction_with_remittance_info(self):
         """Test Transaction remittance lines parsing (smoke test).
@@ -238,3 +242,73 @@ class TestTransactionModel:
         assert transaction.transactionType is not None
         assert transaction.transactionType.key == "PURCHASE"
         assert transaction.transactionType.text == "Einkauf"
+
+
+class TestOptionalAccountAndDates:
+    """AccountBalance without master data; tolerant date parsing."""
+
+    def test_account_balance_without_account(self):
+        data = {
+            "accountId": "A1",
+            "balance": {"value": "1.00", "unit": "EUR"},
+            "balanceEUR": {"value": "1.00", "unit": "EUR"},
+            "availableCashAmount": {"value": "1.00", "unit": "EUR"},
+            "availableCashAmountEUR": {"value": "1.00", "unit": "EUR"},
+        }
+        assert AccountBalance.from_dict(data).account is None
+
+    def test_invalid_valuta_date_stays_raw(self):
+        tx = Transaction.from_dict(
+            {
+                "bookingStatus": "BOOKED",
+                "reference": "R",
+                "valutaDate": "2019-12-32",
+                "newTransaction": False,
+                "bookingDate": {"date": "2019-12-31"},
+            }
+        )
+        assert tx.valutaDate == "2019-12-32"
+        assert tx.valuta_date is None
+        assert tx.bookingDate == date(2019, 12, 31)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("2026-04-11", date(2026, 4, 11)),
+        ({"date": "2026-04-11"}, date(2026, 4, 11)),
+        ("2026-04-11T10:00:00Z", date(2026, 4, 11)),
+        ("2019-12-32", None),
+        ("", None),
+        (None, None),
+        (20260411, None),
+        ("2026", None),
+    ],
+)
+def test_parse_api_date(raw, expected):
+    assert parse_api_date(raw) == expected
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("2026-04-11T18:37:11,55", datetime(2026, 4, 11, 18, 37, 11, 550000, tzinfo=timezone.utc)),
+        (
+            "2026-04-11T18:37:11.1234567Z",
+            datetime(2026, 4, 11, 18, 37, 11, 123456, tzinfo=timezone.utc),
+        ),
+        ("2026-04-11T18:37:11+0200", datetime(2026, 4, 11, 16, 37, 11, tzinfo=timezone.utc)),
+        ("2026-04-11T18:37:11+02", datetime(2026, 4, 11, 16, 37, 11, tzinfo=timezone.utc)),
+        ("2026-04-11T18:37:11-01:30", datetime(2026, 4, 11, 20, 7, 11, tzinfo=timezone.utc)),
+        ("2026-04-11 18:37", datetime(2026, 4, 11, 18, 37, tzinfo=timezone.utc)),
+        ("2026-04-11", datetime(2026, 4, 11, tzinfo=timezone.utc)),
+        ({"timestamp": "2026-04-11T00:00:00Z"}, datetime(2026, 4, 11, tzinfo=timezone.utc)),
+        ({"dateTime": "2026-04-11T00:00:00Z"}, datetime(2026, 4, 11, tzinfo=timezone.utc)),
+        ("2026-04-11T25:00:00", None),
+        ("2026-13-01", None),
+        ("yesterday", None),
+        (None, None),
+    ],
+)
+def test_parse_api_timestamp(raw, expected):
+    assert parse_api_timestamp(raw) == expected
