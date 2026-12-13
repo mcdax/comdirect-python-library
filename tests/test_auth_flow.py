@@ -508,6 +508,31 @@ async def test_tan_callback_errors_are_swallowed(fake: FakeComdirect, make_clien
     assert "Error in TAN status callback" in caplog.text
 
 
+async def test_async_tan_callback_is_awaited(fake: FakeComdirect, make_client) -> None:
+    events: list[str] = []
+
+    async def notify(status: str, data: dict) -> None:
+        await asyncio.sleep(0)
+        events.append(status)
+
+    client = make_client(tan_status_callback=notify)
+    await login(client)
+    assert events == ["requested", "pending", "approved"]
+
+
+async def test_async_tan_callback_errors_are_swallowed(
+    fake: FakeComdirect, make_client, caplog
+) -> None:
+    async def broken(status: str, data: dict) -> None:
+        await asyncio.sleep(0)
+        raise RuntimeError("callback bug")
+
+    client = make_client(tan_status_callback=broken)
+    await login(client)
+    assert "Error in TAN status callback" in caplog.text
+    assert "never awaited" not in caplog.text
+
+
 async def test_progress_callback_every_ten_seconds(
     fake: FakeComdirect, make_client, monkeypatch
 ) -> None:

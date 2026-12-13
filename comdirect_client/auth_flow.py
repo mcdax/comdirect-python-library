@@ -14,10 +14,11 @@ online banking access (PDF §2.3).
 """
 
 import asyncio
+import inspect
 import logging
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -54,7 +55,9 @@ class AuthResult:
     expires_in: int  # seconds until the access token expires
 
 
-TanStatusCallback = Callable[[str, dict[str, Any]], None]
+# Sync, or returning an awaitable that is awaited inline (keep it short: the
+# login waits for it).
+TanStatusCallback = Callable[[str, dict[str, Any]], None | Awaitable[None]]
 
 # Server-supplied values are only echoed in exception texts if they look like
 # the documented enum constants (no free text from the response).
@@ -123,7 +126,7 @@ async def perform_authentication(
             "set push-TAN as the preferred TAN method in the comdirect app"
         )
 
-    _notify_tan_status(
+    await _notify_tan_status(
         tan_status_callback,
         "requested",
         {
@@ -204,7 +207,7 @@ async def _wait_for_push_tan(
     ``asyncio.wait_for``).
     """
     logger.info("Waiting for push-TAN approval (timeout: %ss)", timeout_seconds)
-    _notify_tan_status(
+    await _notify_tan_status(
         tan_status_callback,
         "pending",
         {"tan_type": tan_type, "timeout_seconds": timeout_seconds, "elapsed_seconds": 0},
@@ -248,7 +251,7 @@ async def _wait_for_push_tan(
 
         elapsed = int(_monotonic() - start)
         if status == "AUTHENTICATED":
-            _notify_tan_status(
+            await _notify_tan_status(
                 tan_status_callback, "approved", {"tan_type": tan_type, "elapsed_seconds": elapsed}
             )
             return
@@ -258,7 +261,7 @@ async def _wait_for_push_tan(
         if elapsed // 10 > last_progress_report:
             last_progress_report = elapsed // 10
             logger.info("Still waiting for TAN approval (%ds elapsed)", elapsed)
-            _notify_tan_status(
+            await _notify_tan_status(
                 tan_status_callback,
                 "pending",
                 {
@@ -269,21 +272,24 @@ async def _wait_for_push_tan(
                 },
             )
 
-    _notify_tan_status(
+    await _notify_tan_status(
         tan_status_callback, "timeout", {"tan_type": tan_type, "timeout_seconds": timeout_seconds}
     )
     raise TANTimeoutError(f"TAN approval timed out after {timeout_seconds} seconds")
 
 
-def _notify_tan_status(
+async def _notify_tan_status(
     callback: TanStatusCallback | None,
     status: str,
     data: dict[str, Any],
 ) -> None:
-    """Invoke the TAN status callback if set; swallow any callback errors."""
+    """Invoke the TAN status callback if set (awaiting a returned awaitable);
+    swallow any callback errors. A cancellation of the login still propagates."""
     if callback is None:
         return
     try:
-        callback(status, data)
+        result = callback(status, data)
+        if inspect.isawaitable(result):
+            await result
     except Exception as e:  # noqa: BLE001 — don't let user code break auth
         logger.error("Error in TAN status callback: %s", type(e).__name__)

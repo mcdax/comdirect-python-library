@@ -134,7 +134,7 @@ ComdirectClient(
     timeout_seconds: float = 30.0,
     token_storage_path: str | None = None,
     *,
-    tan_status_callback: Callable[[str, dict], None] | None = None,
+    tan_status_callback: Callable[[str, dict], None | Awaitable[None]] | None = None,
     tan_timeout_seconds: float = 60,
     tan_poll_interval_seconds: float = 1.0,
     allow_insecure_http: bool = False,
@@ -149,7 +149,7 @@ is keyword-only.
 - `base_url` must be `https`. Plain `http` is only accepted with `allow_insecure_http=True` (local test servers). Polling links returned by the server are only followed if they are relative or point to the same origin.
 - `token_storage_path` enables persistent login across process restarts — see [Token management](#token-management).
 - `reauth_callback(reason)` runs (sync or async) when the stored refresh token was rejected and the tokens were dropped (`"token_refresh_failed"` / `"automatic_refresh_failed"`), or when a refresh had an unknown outcome and the tokens are kept but not resent automatically (`"refresh_outcome_unknown"`, also for such a state loaded from the token file).
-- `tan_status_callback(status, data)` fires during push-TAN polling — status is one of `"requested"`, `"pending"`, `"approved"`, `"timeout"`.
+- `tan_status_callback(status, data)` fires during push-TAN polling — status is one of `"requested"`, `"pending"`, `"approved"`, `"timeout"`. It may be sync or return an awaitable (e.g. an `async def`), which is awaited inline — keep it short, the login waits for it. Errors in it are logged and swallowed.
 - Timing parameters are validated: `token_refresh_threshold_seconds` 1–3600 (capped at half the token lifetime at runtime), `timeout_seconds` > 0, `tan_poll_interval_seconds` < `tan_timeout_seconds`. The TAN timeout is a hard deadline for the polling phase: a poll still running when it expires is cancelled, and an approval that arrives later is not accepted (`TANTimeoutError`) — also when a blocked event loop delays the deadline check. Steps 4b/5 after the approval use the normal `timeout_seconds`.
 - `http_client` lets you pass a pre-configured `httpx.AsyncClient` (proxies, custom transport); the client does not close it. Redirects are never followed.
 
