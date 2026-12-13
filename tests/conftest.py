@@ -4,6 +4,15 @@
 endpoints closely enough to drive :class:`ComdirectClient` through realistic
 sequences via ``httpx.MockTransport`` — no network, no real credentials. All
 identifiers are synthetic.
+
+Token behaviour follows the live test of 2026-12-13 (COMDIRECT_API.md):
+
+* a refresh rotates the refresh token and invalidates *all* older access
+  tokens (they get ``401`` without body);
+* a used refresh token gets ``400 invalid_grant`` — nothing else is locked,
+  the newest refresh token keeps working;
+* ``DELETE /oauth/revoke`` with the current access token → ``204`` and the
+  refresh token is dead; with an older access token → ``401``.
 """
 
 import asyncio
@@ -107,8 +116,11 @@ class FakeComdirect:
         self.counter += 1
         return f"{prefix}-{self.counter:04d}"
 
-    def issue_banking_tokens(self) -> dict[str, Any]:
+    def issue_banking_tokens(self, *, rotate: bool = False) -> dict[str, Any]:
+        """New token pair; ``rotate`` (refresh) invalidates all older access tokens."""
         access, refresh = self.next_token("access"), self.next_token("refresh")
+        if rotate:
+            self.access_tokens.clear()
         self.access_tokens.add(access)
         self.refresh_tokens.add(refresh)
         return {
@@ -116,7 +128,7 @@ class FakeComdirect:
             "token_type": "bearer",
             "refresh_token": refresh,
             "expires_in": self.expires_in,
-            "scope": "BANKING_RO BROKERAGE_RW MESSAGES_RO REPORTS_RO SESSION_RW",
+            "scope": "BANKING_RW BROKERAGE_RW MESSAGES_RO REPORTS_RO SESSION_RW",
         }
 
     def count(self, method: str, path: str, *, grant: str | None = None) -> int:
@@ -167,7 +179,7 @@ class FakeComdirect:
         if path == "/oauth/revoke":
             token = self._bearer(request)
             if token not in self.access_tokens:
-                return json_response(401, {"error": "invalid_token"})
+                return httpx.Response(401)
             self.access_tokens.discard(token)
             self.refresh_tokens.clear()
             return httpx.Response(204)
@@ -175,7 +187,7 @@ class FakeComdirect:
             return self._session(request)
         token = self._bearer(request)
         if token not in self.access_tokens:
-            return json_response(401, {"error": "invalid_token"})
+            return httpx.Response(401)  # live: no body, no Content-Type
         return self._api(request)
 
     @staticmethod
@@ -222,9 +234,11 @@ class FakeComdirect:
                 return override
             old = form.get("refresh_token")
             if old not in self.refresh_tokens:
-                return json_response(400, {"error": "invalid_grant"})
+                return json_response(
+                    400, {"error": "invalid_grant", "error_description": "Invalid refresh token"}
+                )
             self.refresh_tokens.discard(old)
-            return json_response(200, self.issue_banking_tokens())
+            return json_response(200, self.issue_banking_tokens(rotate=True))
         return json_response(400, {"error": "unsupported_grant_type"})
 
     def _session(self, request: httpx.Request) -> httpx.Response:
@@ -236,8 +250,9 @@ class FakeComdirect:
         if request.method == "GET" and path == sessions:
             return json_response(200, [{"identifier": SESSION_UUID, "sessionTanActive": False}])
         if request.method == "POST" and path == f"{sessions}/{SESSION_UUID}/validate":
-            # Assumption (not verified live): an unavailable requested type
-            # falls back to the preferred one instead of an error.
+            # Requesting P_TAN_PUSH works (verified live 2026-12-13). Assumption
+            # (not verified): an unavailable requested type falls back to the
+            # preferred one instead of an error.
             try:
                 requested = json.loads(request.headers["x-once-authentication-info"])["typ"]
             except (KeyError, TypeError, ValueError):
