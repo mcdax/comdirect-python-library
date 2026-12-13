@@ -395,12 +395,6 @@ def values_and_paging(data: Any, *, what: str) -> tuple[list[dict[str, Any]], di
     return values, paging if isinstance(paging, dict) else {}
 
 
-def require_object(data: Any, *, what: str) -> dict[str, Any]:
-    if not isinstance(data, dict):
-        raise ResponseFormatError(f"{what}: expected a JSON object")
-    return data
-
-
 # ---------------------------------------------------------------------------
 # OAuth2 token endpoint
 # ---------------------------------------------------------------------------
