@@ -171,6 +171,14 @@ First release after 0.1.0. Compared with the published 0.1.0 wheel:
 - Token file writes use a unique `mkstemp` temp file (`0600`), `fsync` and
   `os.replace` — no predictable `.tmp` name that could be pre-created as a
   symlink. Reads cannot block on a FIFO.
+- The directory is `fsync`-ed after the rename; an I/O error there (`EIO`,
+  `ENOSPC`, `EROFS`, ...) fails the save, so a refresh whose write-ahead mark
+  may not be durable is not sent. Only "not supported" (`EINVAL`, `ENOTSUP`,
+  Windows) is skipped.
+- `logout()`/`close()` no longer hang on Python 3.9–3.11 when the cancelled
+  background loop was woken, or a TAN poll answered, in the same moment:
+  `asyncio.wait_for` there loses the cancellation (fixed in 3.12); the
+  library uses a cancellation-safe timeout instead.
 - `401` responses trigger exactly one coordinated refresh and one retry.
 - Concurrent requests share a single refresh; a refresh scheduled for tokens
   that a login replaced meanwhile sends nothing, and its result is never
