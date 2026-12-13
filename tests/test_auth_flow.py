@@ -26,6 +26,7 @@ from comdirect_client import (
 from comdirect_client.auth_flow import AuthResult
 
 SESSIONS = "/api/session/clients/user/v1/sessions"
+OWN = {"identifier": SESSION_UUID}
 
 
 async def test_full_login_flow(fake: FakeComdirect, make_client) -> None:
@@ -177,13 +178,118 @@ async def test_poll_request_timeout_is_capped_by_tan_deadline(
     fake: FakeComdirect, make_client
 ) -> None:
     fake.tan_statuses = ["PENDING"]
-    client = make_client(timeout_seconds=30, tan_timeout_seconds=1.5, tan_poll_interval_seconds=0.2)
+    client = make_client(timeout_seconds=30, tan_timeout_seconds=0.3, tan_poll_interval_seconds=0.1)
+    loop = asyncio.get_running_loop()
+    start = loop.time()
     with pytest.raises(TANTimeoutError):
         await client.authenticate()
+    assert loop.time() - start < 0.3 + 0.25
     polls = [r for r in fake.requests if r.url.path.endswith(AUTH_ID)]
     assert polls
     for r in polls:
-        assert r.extensions["timeout"]["read"] <= 1.5
+        # No minimum request timeout beyond the TAN deadline.
+        assert 0 < r.extensions["timeout"]["read"] <= 0.3
+
+
+async def test_hanging_poll_cannot_pass_the_tan_deadline(fake: FakeComdirect, make_client) -> None:
+    """The deadline is enforced by us, not by the transport's timeout."""
+
+    async def hang(request: httpx.Request) -> httpx.Response:
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    fake.push(f"GET /api/session/v1/authentications/{AUTH_ID}", hang)
+    client = make_client(
+        timeout_seconds=30, tan_timeout_seconds=0.2, tan_poll_interval_seconds=0.05
+    )
+    with pytest.raises(TANTimeoutError):
+        await asyncio.wait_for(client.authenticate(), 2)
+    assert fake.count("PATCH", f"{SESSIONS}/{SESSION_UUID}") == 0
+
+
+async def test_approval_arriving_after_the_deadline_is_not_accepted(
+    fake: FakeComdirect, make_client
+) -> None:
+    async def slow_approval(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.035)
+        return json_response(200, {"status": "AUTHENTICATED"})
+
+    fake.push(f"GET /api/session/v1/authentications/{AUTH_ID}", slow_approval)
+    client = make_client(tan_timeout_seconds=0.02, tan_poll_interval_seconds=0.005)
+    with pytest.raises(TANTimeoutError):
+        await client.authenticate()
+    assert fake.count("PATCH", f"{SESSIONS}/{SESSION_UUID}") == 0
+    assert not client.is_authenticated()
+
+
+@pytest.mark.parametrize(
+    "expires_in", [10**14, 86_401, "1e30", 1.5, 2**63], ids=["huge", "day+1", "str", "float", "i64"]
+)
+async def test_login_rejects_out_of_range_expires_in(
+    fake: FakeComdirect, make_client, expires_in
+) -> None:
+    def secondary(request: httpx.Request) -> httpx.Response:
+        body = fake.issue_banking_tokens()
+        body["expires_in"] = expires_in
+        return json_response(200, body)
+
+    fake.push("secondary", secondary)
+    client = make_client()
+    with pytest.raises(AuthenticationError, match="expires_in"):
+        await client.authenticate()
+    assert not client.is_authenticated()
+
+
+async def test_out_of_range_expires_in_on_refresh_keeps_tokens(
+    fake: FakeComdirect, make_client
+) -> None:
+    client = make_client()
+    await login(client)
+    old = (client._access_token, client._refresh_token, client._token_expiry)
+
+    def refresh(request: httpx.Request) -> httpx.Response:
+        body = fake.issue_banking_tokens()
+        body["expires_in"] = 10**14
+        return json_response(200, body)
+
+    fake.push("refresh", refresh)
+    assert await client.refresh_token() is False
+    assert (client._access_token, client._refresh_token, client._token_expiry) == old
+
+
+@pytest.mark.parametrize(
+    ("response", "match"),
+    [
+        (json_response(200, {"identifier": "OTHER", "sessionTanActive": True}), "session"),
+        (json_response(200, {"identifier": SESSION_UUID, "sessionTanActive": False}), "active"),
+        (json_response(200, ["x"]), "session"),
+        (httpx.Response(200, text="ok", headers={"content-type": "text/plain"}), "JSON"),
+    ],
+)
+async def test_activation_response_is_validated(
+    fake: FakeComdirect, make_client, response, match
+) -> None:
+    fake.push(f"PATCH {SESSIONS}/{SESSION_UUID}", response)
+    client = make_client()
+    with pytest.raises(SessionActivationError, match=match):
+        await client.authenticate()
+    assert fake.count("POST", "/oauth/token", grant="cd_secondary") == 0
+
+
+async def test_challenge_response_for_other_session_is_rejected(
+    fake: FakeComdirect, make_client
+) -> None:
+    info = {"id": CHALLENGE_ID, "typ": "P_TAN_PUSH", "link": {"href": fake.poll_href}}
+    fake.push(
+        f"POST {SESSIONS}/{SESSION_UUID}/validate",
+        json_response(
+            201, {"identifier": "OTHER"}, {"x-once-authentication-info": json.dumps(info)}
+        ),
+    )
+    client = make_client()
+    with pytest.raises(AuthenticationError, match="session"):
+        await client.authenticate()
+    assert fake.count("GET", f"/api/session/v1/authentications/{AUTH_ID}") == 0
 
 
 @pytest.mark.parametrize(
@@ -265,26 +371,26 @@ async def test_password_grant_server_errors_are_typed(fake: FakeComdirect, make_
             httpx.Response(200, text="x", headers={"content-type": "text/plain"}),
             "JSON",
         ),
-        (f"POST {SESSIONS}/{SESSION_UUID}/validate", json_response(201, {}), "Missing x-once"),
+        (f"POST {SESSIONS}/{SESSION_UUID}/validate", json_response(201, OWN), "Missing x-once"),
         (
             f"POST {SESSIONS}/{SESSION_UUID}/validate",
-            json_response(201, {}, {"x-once-authentication-info": "{broken"}),
+            json_response(201, OWN, {"x-once-authentication-info": "{broken"}),
             "not valid JSON",
         ),
         (
             f"POST {SESSIONS}/{SESSION_UUID}/validate",
-            json_response(201, {}, {"x-once-authentication-info": "[1]"}),
+            json_response(201, OWN, {"x-once-authentication-info": "[1]"}),
             "not a JSON object",
         ),
         (
             f"POST {SESSIONS}/{SESSION_UUID}/validate",
-            json_response(201, {}, {"x-once-authentication-info": '{"typ": "P_TAN_PUSH"}'}),
+            json_response(201, OWN, {"x-once-authentication-info": '{"typ": "P_TAN_PUSH"}'}),
             "missing 'id'",
         ),
         (
             f"POST {SESSIONS}/{SESSION_UUID}/validate",
             json_response(
-                201, {}, {"x-once-authentication-info": '{"id": "1", "typ": "P_TAN_PUSH"}'}
+                201, OWN, {"x-once-authentication-info": '{"id": "1", "typ": "P_TAN_PUSH"}'}
             ),
             "no polling link",
         ),
@@ -421,3 +527,41 @@ def client_account_id() -> str:
     from conftest import ACCOUNT_ID
 
     return ACCOUNT_ID
+
+
+FOREIGN = "Kontonummer DE00 9999 leaked"
+
+
+@pytest.mark.parametrize(
+    ("key", "response"),
+    [
+        ("password", json_response(400, {"error": FOREIGN})),
+        ("secondary", json_response(403, {"error": FOREIGN})),
+        ("secondary", json_response(200, {"access_token": "a", "token_type": FOREIGN})),
+        (
+            f"GET /api/session/v1/authentications/{AUTH_ID}",
+            json_response(200, {"status": FOREIGN}),
+        ),
+        (
+            f"GET {SESSIONS}",
+            httpx.Response(200, text="x", headers={"content-type": f"text/{FOREIGN}"}),
+        ),
+    ],
+)
+async def test_foreign_values_are_not_echoed_in_errors(
+    fake: FakeComdirect, make_client, key, response
+) -> None:
+    fake.push(key, response)
+    client = make_client()
+    with pytest.raises(AuthenticationError) as exc:
+        await client.authenticate()
+    assert FOREIGN not in str(exc.value)
+    assert "DE00" not in repr(exc.value)
+
+
+async def test_foreign_tan_type_is_not_echoed(fake: FakeComdirect, make_client) -> None:
+    fake.tan_type = FOREIGN
+    client = make_client()
+    with pytest.raises(AuthenticationError, match="Unsupported TAN type") as exc:
+        await client.authenticate()
+    assert FOREIGN not in str(exc.value)

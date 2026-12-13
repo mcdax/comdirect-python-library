@@ -151,8 +151,8 @@ class ComdirectClient:
         :mod:`comdirect_client.token_storage`). The file is locked for the
         lifetime of the client.
     :param tan_timeout_seconds: how long to wait for push-TAN approval.
-    :param tan_poll_interval_seconds: push-TAN polling interval (``<=``
-        ``tan_timeout_seconds``; comdirect recommends 1 s).
+    :param tan_poll_interval_seconds: push-TAN polling interval (shorter
+        than ``tan_timeout_seconds``; comdirect recommends 1 s).
     :param http_client: optional pre-configured ``httpx.AsyncClient``; it is
         not closed by :meth:`close`.
     """
@@ -198,8 +198,9 @@ class ComdirectClient:
             "tan_poll_interval_seconds",
             tan_poll_interval_seconds,
             minimum=0.001,
-            maximum=self.tan_timeout_seconds,
         )
+        if self.tan_poll_interval_seconds >= self.tan_timeout_seconds:
+            raise ValueError("tan_poll_interval_seconds must be shorter than tan_timeout_seconds")
         if self.tan_poll_interval_seconds < 1.0:
             logger.warning(
                 "tan_poll_interval_seconds below 1s may trigger rate limiting at comdirect"

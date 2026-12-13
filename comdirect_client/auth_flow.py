@@ -15,6 +15,7 @@ online banking access (PDF §2.3).
 
 import asyncio
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
@@ -41,10 +42,6 @@ DEFAULT_POLL_TIMEOUT_SECONDS = 60
 _monotonic = time.monotonic
 _sleep = asyncio.sleep
 
-# Never let a single poll request take less than this, even right before the
-# deadline — otherwise the last poll is guaranteed to time out.
-_MIN_POLL_REQUEST_TIMEOUT = 1.0
-
 
 @dataclass
 class AuthResult:
@@ -56,6 +53,11 @@ class AuthResult:
 
 
 TanStatusCallback = Callable[[str, dict[str, Any]], None]
+
+# Server-supplied values are only echoed in exception texts if they look like
+# the documented enum constants (no free text from the response).
+_TAN_TYPE_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,31}$")
+_TAN_STATUS_RE = _TAN_TYPE_RE
 
 
 async def perform_authentication(
@@ -81,6 +83,8 @@ async def perform_authentication(
     """
     if tan_timeout_seconds <= 0 or tan_poll_interval_seconds <= 0:
         raise ValueError("TAN timeout and poll interval must be positive")
+    if tan_poll_interval_seconds >= tan_timeout_seconds:
+        raise ValueError("TAN poll interval must be shorter than the TAN timeout")
 
     # Step 1 — password grant → short-lived TWO_FACTOR token.
     step1 = await http_api.oauth_password(
@@ -119,8 +123,9 @@ async def perform_authentication(
 
     # Step 4 — wait for user approval. Only push-TAN is supported headlessly.
     if tan_type != PUSH_TAN:
+        shown = tan_type if _TAN_TYPE_RE.match(tan_type) else "<unrecognised>"
         raise AuthenticationError(
-            f"Unsupported TAN type {tan_type!r}. This library currently "
+            f"Unsupported TAN type {shown}. This library currently "
             f"handles {PUSH_TAN} only. Configure push-TAN in the comdirect "
             f"photoTAN app or extend the client to prompt the user for a TAN."
         )
@@ -184,8 +189,9 @@ async def _wait_for_push_tan(
 
     Transient problems (transport errors, ``5xx``, ``429``) are retried
     until the deadline; ``429`` honours ``Retry-After``. Every other non-200
-    answer aborts the flow. Each poll request's HTTP timeout is capped at the
-    remaining TAN time, so a hanging request cannot push us past the deadline.
+    answer aborts the flow. The deadline is hard: each poll is cancelled when
+    the remaining TAN time is used up (``asyncio.wait_for``), so neither a
+    hanging request nor an approval arriving after the deadline is accepted.
     """
     logger.info("Waiting for push-TAN approval (timeout: %ss)", timeout_seconds)
     _notify_tan_status(
@@ -207,11 +213,18 @@ async def _wait_for_push_tan(
         remaining = deadline - _monotonic()
         if remaining <= 0:
             break
-        request_timeout = max(_MIN_POLL_REQUEST_TIMEOUT, min(request_timeout_seconds, remaining))
         try:
-            status: Optional[str] = await http_api.poll_tan_status(
-                ctx, access_token=access_token, poll_url=poll_url, timeout=request_timeout
+            status: Optional[str] = await asyncio.wait_for(
+                http_api.poll_tan_status(
+                    ctx,
+                    access_token=access_token,
+                    poll_url=poll_url,
+                    timeout=min(request_timeout_seconds, remaining),
+                ),
+                timeout=remaining,
             )
+        except asyncio.TimeoutError:
+            break  # the TAN deadline passed while the poll was in flight
         except RateLimitError as e:
             logger.warning("TAN status poll rate limited; backing off")
             status = None
@@ -228,7 +241,8 @@ async def _wait_for_push_tan(
             )
             return
         if status is not None and status != "PENDING":
-            raise AuthenticationError(f"Unexpected TAN status: {status}")
+            shown = status if _TAN_STATUS_RE.match(status) else "<unrecognised>"
+            raise AuthenticationError(f"Unexpected TAN status: {shown}")
         if elapsed // 10 > last_progress_report:
             last_progress_report = elapsed // 10
             logger.info("Still waiting for TAN approval (%ds elapsed)", elapsed)

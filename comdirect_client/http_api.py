@@ -16,6 +16,7 @@ in :mod:`comdirect_client.client`.
 import email.utils
 import json
 import logging
+import re
 import secrets
 import threading
 import urllib.parse
@@ -346,12 +347,33 @@ def raise_for_status(
     )
 
 
+_MEDIA_TYPE_RE = re.compile(r"^[a-z0-9][a-z0-9.+-]{0,40}/[a-z0-9*][a-z0-9.+*-]{0,60}$")
+
+
+def media_type_of(response: httpx.Response) -> str:
+    """Lower-cased media type of the response without parameters."""
+    return str(response.headers.get("content-type", "")).split(";")[0].strip().lower()
+
+
+def shown_media_type(media_type: str) -> str:
+    """A media type that is safe to put into an exception message."""
+    if not media_type:
+        return "<none>"
+    return media_type if _MEDIA_TYPE_RE.match(media_type) else "<unrecognised>"
+
+
+def is_json_media_type(media_type: str) -> bool:
+    """``application/json``, ``application/problem+json``, ``*/*+json`` ..."""
+    return media_type in ("application/json", "text/json") or media_type.endswith("+json")
+
+
 def parse_json(response: httpx.Response, *, what: str) -> Any:
     """Return the decoded JSON body or raise :class:`ResponseFormatError`."""
     content_type = response.headers.get("content-type", "")
     if content_type and "json" not in content_type.lower():
         raise ResponseFormatError(
-            f"{what}: expected a JSON response, got content type {content_type.split(';')[0]!r}",
+            f"{what}: expected a JSON response, got content type "
+            f"{shown_media_type(media_type_of(response))}",
             status_code=response.status_code,
         )
     try:
@@ -389,6 +411,25 @@ _FORM_HEADERS = {
 }
 _OK = frozenset({200})
 
+# comdirect issues tokens with expires_in=599. Anything outside 1 s .. 1 day is
+# treated as a malformed response (and would overflow datetime arithmetic).
+MAX_EXPIRES_IN = 86_400
+
+# RFC 6749 §5.2 / RFC 6750 §3.1 error codes. Other values from the server are
+# not echoed into exception messages.
+_OAUTH_ERROR_CODES = frozenset(
+    {
+        "invalid_request",
+        "invalid_client",
+        "invalid_grant",
+        "unauthorized_client",
+        "unsupported_grant_type",
+        "invalid_scope",
+        "invalid_token",
+        "insufficient_scope",
+    }
+)
+
 
 @dataclass
 class TokenResponse:
@@ -417,7 +458,7 @@ def parse_token_response(
         raise error(f"{what}: token response is not a JSON object")
     token_type = data.get("token_type")
     if not isinstance(token_type, str) or token_type.lower() != "bearer":
-        raise error(f"{what}: unexpected token_type {token_type!r}")
+        raise error(f"{what}: token_type is not 'bearer'")
     access_token = data.get("access_token")
     if not isinstance(access_token, str) or not access_token.strip():
         raise error(f"{what}: access_token missing or empty")
@@ -429,14 +470,13 @@ def parse_token_response(
     if require_refresh_token and refresh_token is None:
         raise error(f"{what}: refresh_token missing")
     raw_expires = data.get("expires_in")
-    try:
-        if isinstance(raw_expires, bool):
-            raise TypeError
-        expires_in = int(raw_expires)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        raise error(f"{what}: expires_in missing or not a number") from None
-    if expires_in <= 0:
-        raise error(f"{what}: expires_in must be positive")
+    if isinstance(raw_expires, str) and raw_expires.isascii() and raw_expires.isdigit():
+        raw_expires = int(raw_expires) if len(raw_expires) <= 12 else None
+    if isinstance(raw_expires, bool) or not isinstance(raw_expires, int):
+        raise error(f"{what}: expires_in missing or not an integer")
+    expires_in = raw_expires
+    if not 0 < expires_in <= MAX_EXPIRES_IN:
+        raise error(f"{what}: expires_in out of range (1..{MAX_EXPIRES_IN})")
     scope = data.get("scope")
     return TokenResponse(
         access_token=access_token,
@@ -446,13 +486,23 @@ def parse_token_response(
     )
 
 
-def _oauth_error_code(response: httpx.Response) -> Optional[str]:
+def oauth_error_code(response: httpx.Response) -> Optional[str]:
+    """The RFC 6749 ``error`` code of an OAuth error body, or ``None``.
+
+    Unknown codes are returned as ``"other"`` so foreign text never ends up
+    in exception messages.
+    """
     try:
         data = response.json()
     except ValueError:
         return None
     code = data.get("error") if isinstance(data, dict) else None
-    return code if isinstance(code, str) and code.isascii() and len(code) <= 64 else None
+    if not isinstance(code, str) or not code:
+        return None
+    return code if code in _OAUTH_ERROR_CODES else "other"
+
+
+_oauth_error_code = oauth_error_code
 
 
 def _raise_for_auth_status(
@@ -631,6 +681,23 @@ async def get_session_uuid(ctx: ApiContext, *, access_token: str) -> str:
     return identifier
 
 
+def _session_object(
+    response: httpx.Response,
+    *,
+    what: str,
+    session_uuid: str,
+    error: type[ComdirectAPIError],
+) -> dict[str, Any]:
+    """Validate a ``Session`` response body: a JSON object for our session."""
+    try:
+        data = parse_json(response, what=what)
+    except ResponseFormatError as e:
+        raise error(str(e), status_code=response.status_code) from None
+    if not isinstance(data, dict) or data.get("identifier") != session_uuid:
+        raise error(f"{what}: response is not for the requested session")
+    return data
+
+
 async def create_tan_challenge(
     ctx: ApiContext, *, access_token: str, session_uuid: str
 ) -> dict[str, Any]:
@@ -651,6 +718,7 @@ async def create_tan_challenge(
     _raise_for_auth_status(
         response, what=what, error=AuthenticationError, expected=frozenset({200, 201})
     )
+    _session_object(response, what=what, session_uuid=session_uuid, error=AuthenticationError)
     header = response.headers.get("x-once-authentication-info")
     if not header:
         raise AuthenticationError("Missing x-once-authentication-info header")
@@ -699,7 +767,12 @@ async def activate_session(
     session_uuid: str,
     tan_challenge_id: str,
 ) -> None:
-    """Step 4b: activate the session-TAN via ``PATCH``."""
+    """Step 4b: activate the session-TAN via ``PATCH``.
+
+    The answer must be the ``Session`` object for ``session_uuid`` with
+    ``sessionTanActive: true``; anything else raises
+    :class:`SessionActivationError`.
+    """
     what = "Session activation"
     response = await send(
         ctx,
@@ -714,6 +787,11 @@ async def activate_session(
         json_body={"identifier": session_uuid, "sessionTanActive": True, "activated2FA": True},
     )
     _raise_for_auth_status(response, what=what, error=SessionActivationError)
+    session = _session_object(
+        response, what=what, session_uuid=session_uuid, error=SessionActivationError
+    )
+    if session.get("sessionTanActive") is not True:
+        raise SessionActivationError(f"{what}: session-TAN is not active after activation")
 
 
 # ---------------------------------------------------------------------------

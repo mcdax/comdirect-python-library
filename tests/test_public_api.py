@@ -184,6 +184,8 @@ def test_register_callbacks() -> None:
         {"tan_timeout_seconds": 0},
         {"tan_poll_interval_seconds": 0},
         {"tan_poll_interval_seconds": 5, "tan_timeout_seconds": 2},
+        # Equal interval and timeout would leave no time for a single poll.
+        {"tan_poll_interval_seconds": 2, "tan_timeout_seconds": 2},
     ],
 )
 def test_invalid_timing_parameters(kwargs: dict) -> None:
