@@ -128,7 +128,7 @@ x-http-request-info: {"clientRequestId": {"sessionId": "{same_session_id}", "req
 
 **Response Headers** (CRITICAL):
 ```http
-x-once-authentication-info: {"id":"605497991","typ":"P_TAN_PUSH","availableTypes":["P_TAN_PUSH","P_TAN"],"link":{"href":"/api/session/v1/authentications/B33EA0DDE2234C8BA24927E6EEA5E3A1","rel":"related","method":"GET","type":"application/json"}}
+x-once-authentication-info: {"id":"123456789","typ":"P_TAN_PUSH","availableTypes":["P_TAN_PUSH","P_TAN"],"link":{"href":"/api/session/v1/authentications/A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1","rel":"related","method":"GET","type":"application/json"}}
 ```
 
 **Parse and Store**:
@@ -136,7 +136,7 @@ x-once-authentication-info: {"id":"605497991","typ":"P_TAN_PUSH","availableTypes
 const authInfo = JSON.parse(response.headers['x-once-authentication-info']);
 
 // Store these values:
-const tanChallengeId = authInfo.id;              // "605497991"
+const tanChallengeId = authInfo.id;              // "123456789"
 const tanType = authInfo.typ;                     // "P_TAN_PUSH", "P_TAN", or "M_TAN"
 const tanPollUrl = authInfo.link.href;           // "/api/session/v1/authentications/..."
 const tanChallengeInfoFull = response.headers['x-once-authentication-info']; // Store the full header string
@@ -155,7 +155,7 @@ const tanChallengeInfoFull = response.headers['x-once-authentication-info']; // 
 
 **Endpoint**: `GET {tan_poll_url_from_step_3}`
 
-Example: `GET /api/session/v1/authentications/B33EA0DDE2234C8BA24927E6EEA5E3A1`
+Example: `GET /api/session/v1/authentications/A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1`
 
 **Headers**:
 ```http
@@ -230,7 +230,7 @@ x-once-authentication-info: {"id": "{tan_challenge_id_from_step_3}"}
 ```
 
 **Header Details**:
-- `x-once-authentication-info`: Send ONLY the challenge ID in format `{"id": "605497991"}`
+- `x-once-authentication-info`: Send ONLY the challenge ID in format `{"id": "123456789"}`
 - Do NOT send the full authentication info from Step 3
 
 **Body**:

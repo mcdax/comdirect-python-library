@@ -57,7 +57,9 @@ jobs:
 
   test:
     name: Test on Python ${{ matrix.python-version }}
-    runs-on: ubuntu-latest
+    # actions/python-versions has no 3.9 builds for ubuntu-latest (26.04);
+    # keep 3.9 on 24.04 for as long as 3.9 stays supported.
+    runs-on: ${{ matrix.python-version == '3.9' && 'ubuntu-24.04' || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -119,7 +121,7 @@ jobs:
   wheel-smoke:
     name: Install wheel on Python ${{ matrix.python-version }}
     needs: package
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.python-version == '3.9' && 'ubuntu-24.04' || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
