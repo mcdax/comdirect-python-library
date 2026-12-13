@@ -84,9 +84,38 @@ async def test_invalid_credentials(fake: FakeComdirect, make_client) -> None:
 
 async def test_unsupported_tan_type(fake: FakeComdirect, make_client) -> None:
     fake.tan_type = "M_TAN"
+    fake.available_tan_types = ["M_TAN"]
     client = make_client()
     with pytest.raises(AuthenticationError, match="Unsupported TAN type"):
         await client.authenticate()
+
+
+async def test_step3_requests_push_tan_explicitly(fake: FakeComdirect, make_client) -> None:
+    """Without the request header the server would answer with the preferred
+    method (the fake: photoTAN) and the login could not succeed."""
+    assert fake.tan_type == "P_TAN"  # photoTAN preferred, push-TAN available
+    client = make_client()
+    await login(client)
+    (validate,) = [r for r in fake.requests if r.url.path.endswith("/validate")]
+    assert json.loads(validate.headers["x-once-authentication-info"]) == {"typ": "P_TAN_PUSH"}
+
+
+async def test_other_tan_type_despite_push_request_fails_without_polling(
+    fake: FakeComdirect, make_client
+) -> None:
+    fake.available_tan_types = ["P_TAN"]  # push-TAN not set up for this user
+    events: list[str] = []
+    client = make_client(tan_status_callback=lambda s, d: events.append(s))
+    with pytest.raises(AuthenticationError) as exc:
+        await client.authenticate()
+    message = str(exc.value)
+    assert "Unsupported TAN type P_TAN" in message
+    assert "only push-TAN" in message
+    assert "preferred TAN method in the comdirect app" in message
+    assert fake.count("GET", f"/api/session/v1/authentications/{AUTH_ID}") == 0
+    assert fake.count("PATCH", f"{SESSIONS}/{SESSION_UUID}") == 0
+    assert events == []  # nothing to approve: no "requested"
+    assert not client.is_authenticated()
 
 
 @pytest.mark.parametrize(
@@ -561,6 +590,7 @@ async def test_foreign_values_are_not_echoed_in_errors(
 
 async def test_foreign_tan_type_is_not_echoed(fake: FakeComdirect, make_client) -> None:
     fake.tan_type = FOREIGN
+    fake.available_tan_types = [FOREIGN]
     client = make_client()
     with pytest.raises(AuthenticationError, match="Unsupported TAN type") as exc:
         await client.authenticate()

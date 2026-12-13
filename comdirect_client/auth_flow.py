@@ -103,7 +103,7 @@ async def perform_authentication(
     session_uuid = await http_api.get_session_uuid(ctx, access_token=initial_access_token)
     logger.debug("Step 2 OK: session UUID retrieved")
 
-    # Step 3 — trigger TAN challenge.
+    # Step 3 — trigger a push-TAN challenge.
     challenge = await http_api.create_tan_challenge(
         ctx, access_token=initial_access_token, session_uuid=session_uuid
     )
@@ -112,6 +112,16 @@ async def perform_authentication(
     if not isinstance(challenge_id, str) or not challenge_id or not isinstance(tan_type, str):
         raise AuthenticationError("TAN challenge response missing 'id' or 'typ'")
     logger.info("Step 3 OK: TAN challenge created (type=%s, id=%s)", tan_type, mask(challenge_id))
+
+    # Push-TAN was requested in step 3; a server that still answers with
+    # another method (push-TAN not available for this user) gets no polling
+    # and no "requested" notification — there is nothing to approve.
+    if tan_type != PUSH_TAN:
+        shown = tan_type if _TAN_TYPE_RE.match(tan_type) else "<unrecognised>"
+        raise AuthenticationError(
+            f"Unsupported TAN type {shown}: only push-TAN ({PUSH_TAN}) is supported; "
+            "set push-TAN as the preferred TAN method in the comdirect app"
+        )
 
     _notify_tan_status(
         tan_status_callback,
@@ -123,14 +133,7 @@ async def perform_authentication(
         },
     )
 
-    # Step 4 — wait for user approval. Only push-TAN is supported headlessly.
-    if tan_type != PUSH_TAN:
-        shown = tan_type if _TAN_TYPE_RE.match(tan_type) else "<unrecognised>"
-        raise AuthenticationError(
-            f"Unsupported TAN type {shown}. This library currently "
-            f"handles {PUSH_TAN} only. Configure push-TAN in the comdirect "
-            f"photoTAN app or extend the client to prompt the user for a TAN."
-        )
+    # Step 4 — wait for user approval.
     link = challenge.get("link")
     href = link.get("href") if isinstance(link, dict) else None
     if not isinstance(href, str) or not href:

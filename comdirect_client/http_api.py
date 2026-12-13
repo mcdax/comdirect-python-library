@@ -679,6 +679,9 @@ async def oauth_revoke(ctx: ApiContext, *, access_token: str) -> None:
 # ---------------------------------------------------------------------------
 
 _SESSIONS_PATH = "/api/session/clients/user/v1/sessions"
+ONCE_AUTH_INFO_HEADER = "x-once-authentication-info"
+# Step 3 request header: ask for a push-TAN instead of the preferred method.
+REQUEST_PUSH_TAN = '{"typ":"P_TAN_PUSH"}'
 
 
 async def get_session_uuid(ctx: ApiContext, *, access_token: str) -> str:
@@ -724,8 +727,16 @@ def _session_object(
 async def create_tan_challenge(
     ctx: ApiContext, *, access_token: str, session_uuid: str
 ) -> dict[str, Any]:
-    """Step 3: trigger a TAN challenge and return the parsed
+    """Step 3: trigger a push-TAN challenge and return the parsed
     ``x-once-authentication-info`` header (``id``, ``typ``, ``link`` ...).
+
+    Without a request header the server creates a challenge of the user's
+    *preferred* TAN method (PDF §2.3), e.g. a photoTAN that this library
+    cannot answer — and every challenge counts towards the lock after five
+    unanswered ones. So push-TAN is requested explicitly. The PDF describes
+    this header only for the *repeated* validate call (choosing another
+    method after the first challenge); sending it on the first call is not
+    yet verified against the live API.
 
     Swagger documents ``200``; COMDIRECT_API.md observed ``201`` — both accepted.
     """
@@ -735,7 +746,11 @@ async def create_tan_challenge(
         "POST",
         build_url(ctx.base_url, f"{_SESSIONS_PATH}/{quote_segment(session_uuid)}/validate"),
         what=what,
-        headers={**ctx.bearer_headers(access_token), "Content-Type": "application/json"},
+        headers={
+            **ctx.bearer_headers(access_token),
+            "Content-Type": "application/json",
+            ONCE_AUTH_INFO_HEADER: REQUEST_PUSH_TAN,
+        },
         json_body={"identifier": session_uuid, "sessionTanActive": True, "activated2FA": True},
     )
     _raise_for_auth_status(

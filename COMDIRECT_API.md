@@ -106,7 +106,20 @@ Authorization: Bearer {access_token_from_step_1}
 Accept: application/json
 Content-Type: application/json
 x-http-request-info: {"clientRequestId": {"sessionId": "{same_session_id}", "requestId": "{new_9_digit_number}"}}
+x-once-authentication-info: {"typ":"P_TAN_PUSH"}
 ```
+
+**Requesting push-TAN (not yet verified live)**: without an
+`x-once-authentication-info` request header the server creates a challenge of
+the user's *preferred* TAN method (PDF §2.3) — e.g. a photoTAN, which a
+headless client cannot answer, while the challenge still counts towards the
+lock after five unanswered challenges. The PDF describes the header
+`{"typ":"P_TAN_PUSH"}` only for the *repeated* validate call (switching to
+another method after the first challenge); this library sends it on the
+first call. Whether comdirect accepts it there has not been verified against
+the live API yet. If the response still carries another `typ` (push-TAN not
+set up), the library stops without polling and asks the user to set push-TAN
+as the preferred method in the comdirect app.
 
 **Body**:
 ```json

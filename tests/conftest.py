@@ -83,7 +83,11 @@ class FakeComdirect:
         self.two_factor_tokens: set[str] = set()
         self.activated: set[str] = set()
         self.tan_statuses: list[str] = ["PENDING", "AUTHENTICATED"]
-        self.tan_type = "P_TAN_PUSH"
+        # The user's preferred TAN method: step 3 answers with it unless the
+        # request header asks for another available one (PDF §2.3). Default:
+        # photoTAN preferred, so a login only works if push-TAN is requested.
+        self.tan_type = "P_TAN"
+        self.available_tan_types: list[str] = ["P_TAN_PUSH", "P_TAN"]
         self.poll_href = f"/api/session/v1/authentications/{AUTH_ID}"
         self.transactions: list[dict[str, Any]] = [transaction(f"REF{i:05d}") for i in range(3)]
         self.ignore_paging_first = False
@@ -232,10 +236,17 @@ class FakeComdirect:
         if request.method == "GET" and path == sessions:
             return json_response(200, [{"identifier": SESSION_UUID, "sessionTanActive": False}])
         if request.method == "POST" and path == f"{sessions}/{SESSION_UUID}/validate":
+            # Assumption (not verified live): an unavailable requested type
+            # falls back to the preferred one instead of an error.
+            try:
+                requested = json.loads(request.headers["x-once-authentication-info"])["typ"]
+            except (KeyError, TypeError, ValueError):
+                requested = None
+            typ = requested if requested in self.available_tan_types else self.tan_type
             info = {
                 "id": CHALLENGE_ID,
-                "typ": self.tan_type,
-                "availableTypes": ["P_TAN_PUSH", "P_TAN"],
+                "typ": typ,
+                "availableTypes": self.available_tan_types,
                 "link": {"href": self.poll_href, "rel": "self", "method": "GET"},
             }
             return json_response(

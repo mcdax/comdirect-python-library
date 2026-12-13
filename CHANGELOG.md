@@ -170,6 +170,14 @@ First release after 0.1.0. Compared with the published 0.1.0 wheel:
 
 ### Fixed
 
+- The login requests push-TAN explicitly (`x-once-authentication-info:
+  {"typ":"P_TAN_PUSH"}` on the validate call; not yet verified against the
+  live API). Before, comdirect created a challenge of the preferred method
+  (e.g. photoTAN) that the library could not answer, while it still counted
+  towards the lock after five challenges. If another method is returned
+  anyway, `AuthenticationError` says to set push-TAN as the preferred method
+  in the comdirect app; nothing is polled and no `"requested"` status is
+  reported.
 - Token file writes use a unique `mkstemp` temp file (`0600`), `fsync` and
   `os.replace` — no predictable `.tmp` name that could be pre-created as a
   symlink. Reads cannot block on a FIFO.
