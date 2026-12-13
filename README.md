@@ -21,14 +21,13 @@ wrapped (yet): the single-account balance endpoint, order dimensions
 > corrected `remittanceInfo` parser, live pagination limits, and
 > verified Accept-header behaviour for document downloads. The hardening
 > in 0.2.0 (token handling, error mapping, retries) is covered by an offline
-> test suite against a simulated API; it has not been re-run against
-> production yet.
+> test suite against a simulated API; login with explicit push-TAN, token
+> rotation, refresh-token reuse and revoke were verified against production
+> on 2026-12-13.
 
-> **Version note**: PyPI currently has only **0.1.0**, which contains the
-> banking basics (balances, transactions) but none of the brokerage,
-> messages, reports, pagination or hardening features described here. They
-> ship with **0.2.0** (unreleased, see [`CHANGELOG.md`](CHANGELOG.md)).
-> Until then install from Git (see below).
+> **Upgrading from 0.1.0?** See the migration notes in
+> [`CHANGELOG.md`](CHANGELOG.md) (Python 3.11+, new token file format —
+> one new push-TAN after the update).
 
 ## Features
 
@@ -57,11 +56,7 @@ wrapped (yet): the single-account balance endpoint, order dimensions
 ## Installation
 
 ```bash
-# 0.2.0 is not on PyPI yet — install from Git:
-pip install "comdirect-client @ git+https://github.com/mcdax/comdirect-python-library.git"
-
-# Once 0.2.0 is released:
-pip install "comdirect-client>=0.2"
+pip install comdirect-client
 ```
 
 Requires Python 3.11+. Sole runtime dependency is `httpx` (0.27 or 0.28). The
