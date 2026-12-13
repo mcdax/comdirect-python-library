@@ -94,3 +94,155 @@ def test_timestamps_with_offset_are_normalized_to_utc() -> None:
     assert value is not None
     assert value.utcoffset() == timedelta(0)
     assert value.hour == 9
+
+
+def test_parsed_remittance_repr_hides_purpose_and_references() -> None:
+    from comdirect_client import ParsedRemittance
+
+    parsed = ParsedRemittance(
+        buchungstext_lines=[PURPOSE, NAME],
+        end_to_end_reference="E2E-" + ID,
+        mandate_reference="MANDATE-" + ID,
+        creditor_id="DE98ZZZ09999999999",
+    )
+    _secrets_absent(repr(parsed), PURPOSE, NAME, ID, "DE98ZZZ09999999999")
+    assert parsed.buchungstext_lines == [PURPOSE, NAME]
+
+
+# Fields of exported models whose repr may show the raw value: amounts,
+# dates, enums, flags, public instrument data, bank codes and nested models
+# that have their own redacted repr. Every other field must be redacted.
+_NOT_PERSONAL = {
+    "BusinessMessage": {"severity", "key", "message", "origin"},
+    "AccountBalance": {
+        "account",
+        "balance",
+        "balanceEUR",
+        "availableCashAmount",
+        "availableCashAmountEUR",
+    },
+    "Account": {"currency", "accountType", "bic", "creditLimit"},
+    "Transaction": {
+        "bookingStatus",
+        "valutaDate",
+        "newTransaction",
+        "amount",
+        "transactionType",
+        "bookingDate",
+        "remitter",
+        "debtor",
+        "creditor",
+    },
+    "AmountValue": {"value", "unit"},
+    "EnumText": {"key", "text"},
+    "AccountInformation": {"bic"},
+    "DepotPosition": {
+        "wkn",
+        "custodyType",
+        "quantity",
+        "availableQuantity",
+        "currentPrice",
+        "purchasePrice",
+        "currentValue",
+        "purchaseValue",
+        "profitLossPurchaseAbs",
+        "profitLossPurchaseRel",
+        "profitLossPrevDayAbs",
+        "profitLossPrevDayRel",
+        "instrument",
+        "version",
+        "prevDayPrice",
+        "prevDayValue",
+    },
+    "DepotTransaction": {
+        "bookingStatus",
+        "bookingDate",
+        "settlementDate",
+        "businessDate",
+        "quantity",
+        "instrumentId",
+        "instrument",
+        "executionPrice",
+        "transactionValue",
+        "transactionDirection",
+        "transactionType",
+        "fxRate",
+    },
+    "Execution": {"executionNumber", "executedQuantity", "executionPrice", "executionTimestamp"},
+    "Instrument": {
+        "instrumentId",
+        "wkn",
+        "isin",
+        "mnemonic",
+        "name",
+        "shortName",
+        "staticData",
+        "orderDimensions",
+        "fundsDistribution",
+        "derivativeData",
+    },
+    "Order": {
+        "creationTimestamp",
+        "orderType",
+        "orderStatus",
+        "side",
+        "instrumentId",
+        "venueId",
+        "quantity",
+        "openQuantity",
+        "cancelledQuantity",
+        "executedQuantity",
+        "limit",
+        "triggerLimit",
+        "validityType",
+        "validity",
+        "expectedValue",
+        "executions",
+        "version",
+        "legNumber",
+        "bestEx",
+        "limitExtension",
+        "tradingRestriction",
+        "trailingLimitDistAbs",
+        "trailingLimitDistRel",
+        "subOrders",
+        "instrument",
+    },
+    "Price": {"price", "priceDateTime", "quantity", "type"},
+    "Document": {"mimeType", "dateCreation", "deletable", "advertisement", "documentMetaData"},
+    "DocumentMetadata": {"archived", "alreadyRead", "predocumentExists", "dateRead"},
+    "ProductBalance": {"productType", "clientConnectionType"},
+}
+
+
+def _exported_dataclasses() -> list[type]:
+    import dataclasses
+
+    import comdirect_client
+
+    found = []
+    for name in comdirect_client.__all__:
+        obj = getattr(comdirect_client, name)
+        if isinstance(obj, type) and dataclasses.is_dataclass(obj):
+            found.append(obj)
+    return found
+
+
+@pytest.mark.parametrize("cls", _exported_dataclasses(), ids=lambda c: c.__name__)
+def test_every_exported_model_redacts_personal_fields(cls: type) -> None:
+    """Fill every field with a synthetic personal value; only fields that
+    were reviewed as non-personal may show it in ``repr()``."""
+    import dataclasses
+
+    allowed = _NOT_PERSONAL.get(cls.__name__, set())
+    obj = object.__new__(cls)
+    sentinels = {}
+    for f in dataclasses.fields(cls):
+        value = f"PII-{f.name}-Erika-Mustermann-DE89370400440532013000"
+        sentinels[f.name] = value
+        object.__setattr__(obj, f.name, value)
+    text = repr(obj)
+    leaked = [name for name, value in sentinels.items() if value in text and name not in allowed]
+    assert leaked == [], f"{cls.__name__} repr shows {leaked}"
+    unknown = allowed - set(sentinels)
+    assert unknown == set(), f"stale allow-list entries for {cls.__name__}: {unknown}"
