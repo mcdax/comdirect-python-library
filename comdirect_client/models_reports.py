@@ -8,8 +8,10 @@ callers can branch on ``productType`` without us having to model every
 product variant.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Optional
+
+from comdirect_client._redact import HIDE, MASK, redacted_repr
 
 
 @dataclass
@@ -23,11 +25,13 @@ class ProductBalance:
     sub-classes once you know which product types you need.
     """
 
-    productId: str
+    productId: str = field(metadata=MASK)
     productType: str
-    targetClientId: Optional[str] = None
+    targetClientId: Optional[str] = field(default=None, metadata=MASK)
     clientConnectionType: Optional[str] = None
-    balance: Optional[dict[str, Any]] = None
+    balance: Optional[dict[str, Any]] = field(default=None, metadata=HIDE)
+
+    __repr__ = redacted_repr
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ProductBalance":

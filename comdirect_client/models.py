@@ -7,11 +7,12 @@ parses ``remittanceInfo`` via :mod:`comdirect_client.remittance`.
 """
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Optional
 
+from comdirect_client._redact import HIDE, MASK, redacted_repr
 from comdirect_client.remittance import ParsedRemittance
 from comdirect_client.remittance import parse as parse_remittance
 
@@ -44,8 +45,9 @@ def parse_api_timestamp(value: Any) -> Optional[datetime]:
     """Parse comdirect ``DateTimeString`` / ``TimestampString`` values.
 
     Handles ``YYYY-MM-DDThh:mm:ss[,.]fff…`` with ``Z``, ``±hh``, ``±hhmm`` or
-    ``±hh:mm`` offsets (Python 3.9's ``fromisoformat`` cannot). Values without
-    an offset are documented as UTC and returned as UTC-aware datetimes.
+    ``±hh:mm`` offsets (Python 3.9's ``fromisoformat`` cannot). The result is
+    always normalized to UTC (``tzinfo=timezone.utc``); values without an
+    offset are documented as UTC.
     Returns ``None`` for missing or unparseable values.
     """
     if isinstance(value, dict):
@@ -74,8 +76,8 @@ def parse_api_timestamp(value: Any) -> Optional[datetime]:
             int(match["s"] or 0),
             int(frac),
             tzinfo=tz,
-        )
-    except ValueError:
+        ).astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         return None
 
 
@@ -127,9 +129,11 @@ class AccountInformation:
     debtor or creditor).
     """
 
-    holderName: str
-    iban: Optional[str] = None
+    holderName: str = field(metadata=HIDE)
+    iban: Optional[str] = field(default=None, metadata=MASK)
     bic: Optional[str] = None
+
+    __repr__ = redacted_repr
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "AccountInformation":
@@ -144,14 +148,16 @@ class AccountInformation:
 class Account:
     """Master data for a comdirect account (Giro, Tagesgeld, etc.)."""
 
-    accountId: str
-    accountDisplayId: str
+    accountId: str = field(metadata=MASK)
+    accountDisplayId: str = field(metadata=MASK)
     currency: str
-    clientId: str
+    clientId: str = field(metadata=MASK)
     accountType: EnumText
-    iban: Optional[str] = None
+    iban: Optional[str] = field(default=None, metadata=MASK)
     bic: Optional[str] = None
     creditLimit: Optional[AmountValue] = None
+
+    __repr__ = redacted_repr
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Account":
@@ -178,12 +184,14 @@ class AccountBalance:
     master-data object in that case.
     """
 
-    accountId: str
+    accountId: str = field(metadata=MASK)
     account: Optional[Account]
     balance: AmountValue
     balanceEUR: AmountValue
     availableCashAmount: AmountValue
     availableCashAmountEUR: AmountValue
+
+    __repr__ = redacted_repr
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "AccountBalance":
@@ -212,19 +220,21 @@ class Transaction:
     """
 
     bookingStatus: str
-    reference: str
+    reference: str = field(metadata=MASK)
     valutaDate: str
     newTransaction: bool
     amount: Optional[AmountValue] = None
     transactionType: Optional[EnumText] = None
-    remittanceInfo: Optional[str] = None
+    remittanceInfo: Optional[str] = field(default=None, metadata=HIDE)
     bookingDate: Optional[date] = None
     remitter: Optional[AccountInformation] = None
     debtor: Optional[AccountInformation] = None
     creditor: Optional[AccountInformation] = None
-    endToEndReference: Optional[str] = None
-    directDebitCreditorId: Optional[str] = None
-    directDebitMandateId: Optional[str] = None
+    endToEndReference: Optional[str] = field(default=None, metadata=HIDE)
+    directDebitCreditorId: Optional[str] = field(default=None, metadata=MASK)
+    directDebitMandateId: Optional[str] = field(default=None, metadata=MASK)
+
+    __repr__ = redacted_repr
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Transaction":

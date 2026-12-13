@@ -5,8 +5,10 @@ download returns raw binary (PDF or HTML) — see ``get_document_content``
 in :mod:`comdirect_client.http_api` for the Accept-header dance required.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Optional
+
+from comdirect_client._redact import HIDE, MASK, redacted_repr
 
 
 @dataclass
@@ -32,13 +34,15 @@ class DocumentMetadata:
 class Document:
     """A single document in the customer's PostBox."""
 
-    documentId: str
-    name: str
+    documentId: str = field(metadata=MASK)
+    name: str = field(metadata=HIDE)
     mimeType: str
     dateCreation: Optional[str] = None
     deletable: bool = False
     advertisement: bool = False
     documentMetaData: Optional[DocumentMetadata] = None
+
+    __repr__ = redacted_repr
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Document":

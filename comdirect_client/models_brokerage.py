@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any, Optional
 
+from comdirect_client._redact import HIDE, MASK, redacted_repr
 from comdirect_client.models import AmountValue, EnumText, parse_api_date, parse_api_timestamp
 
 
@@ -107,12 +108,14 @@ class Price:
 class Depot:
     """Master data for a comdirect securities account."""
 
-    depotId: str
-    depotDisplayId: str
-    clientId: str
-    defaultSettlementAccountId: Optional[str] = None
-    settlementAccountIds: list[str] = field(default_factory=list)
+    depotId: str = field(metadata=MASK)
+    depotDisplayId: str = field(metadata=MASK)
+    clientId: str = field(metadata=MASK)
+    defaultSettlementAccountId: Optional[str] = field(default=None, metadata=MASK)
+    settlementAccountIds: list[str] = field(default_factory=list, metadata=HIDE)
     raw: dict[str, Any] = _raw()
+
+    __repr__ = redacted_repr
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Depot":
@@ -130,8 +133,8 @@ class Depot:
 class DepotPosition:
     """A single holding inside a depot."""
 
-    depotId: str
-    positionId: str
+    depotId: str = field(metadata=MASK)
+    positionId: str = field(metadata=MASK)
     wkn: Optional[str] = None
     custodyType: Optional[str] = None
     quantity: Optional[AmountValue] = None
@@ -149,6 +152,8 @@ class DepotPosition:
     prevDayPrice: Optional[Price] = None
     prevDayValue: Optional[AmountValue] = None
     raw: dict[str, Any] = _raw()
+
+    __repr__ = redacted_repr
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "DepotPosition":
@@ -185,7 +190,7 @@ class DepotPosition:
 class DepotTransaction:
     """A buy / sell / transfer in a depot."""
 
-    transactionId: str
+    transactionId: str = field(metadata=MASK)
     bookingStatus: Optional[str] = None
     bookingDate: Optional[date] = None
     settlementDate: Optional[datetime] = None
@@ -199,6 +204,8 @@ class DepotTransaction:
     transactionType: Optional[str] = None  # BUY / SELL / TRANSFER_IN / TRANSFER_OUT
     fxRate: Optional[dict[str, Any]] = None
     raw: dict[str, Any] = _raw()
+
+    __repr__ = redacted_repr
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "DepotTransaction":
@@ -231,12 +238,14 @@ class DepotTransaction:
 class Execution:
     """A single execution (fill) within an order."""
 
-    executionId: str
+    executionId: str = field(metadata=MASK)
     executionNumber: Optional[int] = None
     executedQuantity: Optional[AmountValue] = None
     executionPrice: Optional[AmountValue] = None
     executionTimestamp: Optional[datetime] = None
     raw: dict[str, Any] = _raw()
+
+    __repr__ = redacted_repr
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Execution":
@@ -255,9 +264,9 @@ class Order:
     """An order (market/limit/stop/...) with executions and sub-orders
     (legs of combination orders such as ``ONE_CANCELS_OTHER``)."""
 
-    orderId: str
-    depotId: Optional[str] = None
-    settlementAccountId: Optional[str] = None
+    orderId: str = field(metadata=MASK)
+    depotId: Optional[str] = field(default=None, metadata=MASK)
+    settlementAccountId: Optional[str] = field(default=None, metadata=MASK)
     creationTimestamp: Optional[datetime] = None
     orderType: Optional[str] = None
     orderStatus: Optional[str] = None
@@ -274,11 +283,11 @@ class Order:
     validity: Optional[date] = None
     expectedValue: Optional[AmountValue] = None
     executions: list[Execution] = field(default_factory=list)
-    quoteTicketId: Optional[str] = None
+    quoteTicketId: Optional[str] = field(default=None, metadata=MASK)
     version: Optional[str] = None
     legNumber: Optional[int] = None
     bestEx: Optional[bool] = None
-    quoteId: Optional[str] = None
+    quoteId: Optional[str] = field(default=None, metadata=MASK)
     limitExtension: Optional[str] = None
     tradingRestriction: Optional[str] = None
     trailingLimitDistAbs: Optional[AmountValue] = None
@@ -286,6 +295,8 @@ class Order:
     subOrders: list["Order"] = field(default_factory=list)
     instrument: Optional[Instrument] = None
     raw: dict[str, Any] = _raw()
+
+    __repr__ = redacted_repr
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Order":
