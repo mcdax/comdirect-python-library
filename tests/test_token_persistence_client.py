@@ -88,3 +88,25 @@ async def test_save_failure_is_logged_not_raised(
     monkeypatch.setattr(client._token_storage, "save_tokens", boom)
     await login(client)
     assert "Failed to save tokens" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [{"token_expiry": "0001-01-01T00:00:00"}, {"token_lifetime": 10**400}],
+)
+async def test_extreme_values_in_the_token_file_do_not_break_the_client(
+    fake: FakeComdirect, make_client, path: Path, fields: dict
+) -> None:
+    first = make_client(token_storage_path=str(path))
+    await login(first)
+    await first.close()
+    data = json.loads(path.read_text())
+    data.update(fields)
+    path.write_text(json.dumps(data))
+    os.chmod(path, 0o600)
+    client = make_client(token_storage_path=str(path))
+    async with client:
+        if client.is_authenticated():
+            await client.get_account_balances()
+        else:
+            await login(client)

@@ -429,7 +429,7 @@ def test_v2_file_without_refresh_state_loads_with_defaults(path: Path) -> None:
 
 @pytest.mark.parametrize(
     ("unknown", "not_before", "expect_unknown"),
-    [("yes", "garbage", True), (1, 12, True), (None, None, False)],
+    [("yes", "garbage", True), (1, 12, True), (None, None, True), (0, None, True)],
 )
 def test_malformed_refresh_state_loads_conservatively(
     path: Path, unknown: object, not_before: object, expect_unknown: bool
@@ -451,3 +451,48 @@ def test_malformed_refresh_state_loads_conservatively(
     assert loaded.load_tokens() is not None
     assert loaded.last_refresh_outcome_unknown is expect_unknown
     assert loaded.last_refresh_not_before is None
+
+
+def _v2(**fields: object) -> dict:
+    data: dict = {
+        "format": FILE_FORMAT,
+        "version": 2,
+        "binding": BINDING,
+        "access_token": "a",
+        "refresh_token": "r",
+        "token_expiry": utc_now().isoformat(),
+    }
+    data.update(fields)
+    return data
+
+
+@pytest.mark.parametrize(
+    "expiry",
+    ["0001-01-01T00:00:00", "0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00"],
+)
+def test_token_expiry_outside_a_sane_range_is_rejected(path: Path, expiry: str) -> None:
+    write_raw(path, _v2(token_expiry=expiry))
+    with pytest.raises(TokenStorageError, match="out of range"):
+        store(path).load_tokens()
+
+
+def test_token_expiry_is_normalized_to_utc(path: Path) -> None:
+    write_raw(path, _v2(token_expiry="2030-01-01T01:00:00+01:00"))
+    loaded = store(path).load_tokens()
+    assert loaded is not None
+    assert loaded[2] == datetime(2030, 1, 1, tzinfo=timezone.utc)
+    assert loaded[2].utcoffset() == timedelta(0)
+
+
+@pytest.mark.parametrize("lifetime", [10**400, 86401, 0, -5, 1.5, True])
+def test_token_lifetime_outside_http_bounds_is_dropped(path: Path, lifetime: object) -> None:
+    write_raw(path, _v2(token_lifetime=lifetime))
+    loaded = store(path)
+    assert loaded.load_tokens() is not None
+    assert loaded.last_token_lifetime is None
+
+
+def test_extreme_refresh_not_before_loads_without_error(path: Path) -> None:
+    write_raw(path, _v2(refresh_not_before="9999-12-31T23:59:59-01:00"))
+    loaded = store(path)
+    assert loaded.load_tokens() is not None

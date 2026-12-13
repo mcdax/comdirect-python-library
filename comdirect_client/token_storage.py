@@ -18,9 +18,14 @@ File format (version 2)::
   refresh token may have been processed; the client does not resend it
   automatically) and ``refresh_not_before`` (UTC end of the shared retry
   block, e.g. from ``Retry-After``) survive a restart. Both are optional:
-  files without them load with ``false`` / ``null``. A malformed
-  ``refresh_outcome_unknown`` counts as ``true`` (never resend by accident),
-  a malformed ``refresh_not_before`` is ignored.
+  files without them load with ``false`` / ``null``. Any other value than
+  a missing field or ``false`` (also ``null``) counts as ``true`` (never
+  resend by accident); a malformed ``refresh_not_before`` is ignored.
+  :class:`~comdirect_client.ComdirectClient` writes ``true`` *before* it
+  sends a refresh (write-ahead), so a crash mid-refresh is recognized.
+* **Ranges** — ``token_expiry`` is normalized to UTC and must lie between
+  1970 and 9000 (else the file counts as corrupt); a ``token_lifetime``
+  outside 1..86400 s (the bound for ``expires_in``) is dropped.
 
 * **Binding** — tokens are only loaded if the file was written for the same
   ``client_id``, username (Zugangsnummer) and normalized API origin. The
@@ -62,7 +67,7 @@ import logging
 import os
 import stat
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import IO, Any, Optional
 
@@ -77,6 +82,11 @@ logger = logging.getLogger(__name__)
 
 FILE_FORMAT = "comdirect-client/tokens"
 FILE_VERSION = 2
+# Plausible range for a stored expiry; keeps date arithmetic overflow-free.
+_MIN_EXPIRY = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_MAX_EXPIRY = datetime(9000, 1, 1, tzinfo=timezone.utc)
+# Same bound as for ``expires_in`` in HTTP responses (http_api.MAX_EXPIRES_IN).
+_MAX_LIFETIME = 86_400
 
 __all__ = [
     "FILE_FORMAT",
@@ -300,15 +310,22 @@ class TokenPersistence:
             raise TokenStorageError(
                 f"Token file {self.storage_path} has invalid datetime format: {e}"
             ) from e
-        token_expiry = _as_utc(token_expiry)
+        try:
+            token_expiry = _as_utc(token_expiry).astimezone(timezone.utc)
+        except (OverflowError, ValueError):
+            token_expiry = _MIN_EXPIRY - timedelta(days=1)  # rejected below
+        if not _MIN_EXPIRY <= token_expiry <= _MAX_EXPIRY:
+            raise TokenStorageError(f"Token file {self.storage_path} has token_expiry out of range")
         lifetime = data.get("token_lifetime")
         self.last_token_lifetime = (
             lifetime
-            if isinstance(lifetime, int) and not isinstance(lifetime, bool) and lifetime > 0
+            if isinstance(lifetime, int)
+            and not isinstance(lifetime, bool)
+            and 0 < lifetime <= _MAX_LIFETIME
             else None
         )
-        unknown = data.get("refresh_outcome_unknown")
-        self.last_refresh_outcome_unknown = unknown is not None and unknown is not False
+        # Only a missing field or ``false`` is a known outcome (module docstring).
+        self.last_refresh_outcome_unknown = data.get("refresh_outcome_unknown", False) is not False
         try:
             self.last_refresh_not_before = _as_utc(
                 datetime.fromisoformat(data["refresh_not_before"])
