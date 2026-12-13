@@ -25,6 +25,13 @@ async def wait_with_timeout(aw: Awaitable[T], timeout: Optional[float]) -> T:
     inner task is cancelled and awaited first, so nothing keeps running.
     """
     task = asyncio.ensure_future(aw)
+    if timeout is not None and timeout <= 0:
+        # Same as asyncio.wait_for: a non-positive timeout does not give the
+        # awaitable a chance to run.
+        await _cancel_and_drain(task)
+        if task.cancelled():
+            raise asyncio.TimeoutError
+        return task.result()
     try:
         # asyncio.wait never swallows a cancellation of the waiting task.
         done, _ = await asyncio.wait({task}, timeout=timeout)
@@ -39,12 +46,24 @@ async def wait_with_timeout(aw: Awaitable[T], timeout: Optional[float]) -> T:
 
 
 async def _cancel_and_drain(task: "asyncio.Future[Any]") -> None:
-    """Cancel ``task``, wait until it is done and mark its outcome as
-    retrieved (no "exception was never retrieved" warning)."""
+    """Cancel ``task``, wait until it is really done and mark its outcome as
+    retrieved (no "exception was never retrieved" warning).
+
+    Further cancellations of the caller while draining are absorbed until the
+    inner task has finished (its own cleanup may await, e.g. httpcore closing
+    a connection); then one ``CancelledError`` is re-raised. Otherwise the
+    inner task would keep running unsupervised.
+    """
     task.cancel()
-    try:
-        if not task.done():
+    cancelled_while_draining = False
+    while not task.done():
+        try:
             await asyncio.wait({task})
-    finally:
-        if task.done() and not task.cancelled():
-            task.exception()
+        except asyncio.CancelledError:
+            # Do not cancel the inner task again: that would interrupt the
+            # cleanup it is already running in response to the first cancel.
+            cancelled_while_draining = True
+    if not task.cancelled():
+        task.exception()
+    if cancelled_while_draining:
+        raise asyncio.CancelledError

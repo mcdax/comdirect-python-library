@@ -8,6 +8,7 @@ yet. They must pass on every supported Python version and must not hang.
 """
 
 import asyncio
+import gc
 import sys
 from pathlib import Path
 from typing import Any
@@ -124,6 +125,86 @@ async def test_inner_result_after_timeout_cancellation_is_returned() -> None:
         return "unreachable"
 
     assert await wait_with_timeout(stubborn(), 0.01) == "finished anyway"
+
+
+def _slow_cleanup_inner(state: "dict[str, Any]") -> Any:
+    """Inner coroutine whose cancellation cleanup itself awaits (like
+    httpcore closing a connection) and then fails."""
+
+    async def inner() -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            state["cleanup_started"] = True
+            await state["release"].wait()
+            state["cleanup_finished"] = True
+            raise ValueError("cleanup failed") from None
+
+    return inner()
+
+
+def _collect_loop_errors() -> "list[dict[str, Any]]":
+    errors: list[dict[str, Any]] = []
+    asyncio.get_running_loop().set_exception_handler(lambda _loop, ctx: errors.append(ctx))
+    return errors
+
+
+async def _wait_until_async(predicate: Any, timeout: float = 2.0) -> None:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while not predicate():
+        if loop.time() > deadline:
+            pytest.fail("condition not reached")
+        await asyncio.sleep(0.005)
+
+
+async def test_repeated_cancellation_while_draining_waits_for_inner_task() -> None:
+    errors = _collect_loop_errors()
+    state: dict[str, Any] = {"release": asyncio.Event()}
+    outer = asyncio.ensure_future(wait_with_timeout(_slow_cleanup_inner(state), None))
+    await asyncio.sleep(0)
+    outer.cancel()
+    await _wait_until_async(lambda: state.get("cleanup_started"))
+    outer.cancel()  # second cancellation during the drain
+    await asyncio.sleep(0)
+    assert not outer.done()  # still supervising the inner task
+    state["release"].set()
+    with pytest.raises(asyncio.CancelledError):
+        await outer
+    assert state.get("cleanup_finished") is True
+    gc.collect()
+    await asyncio.sleep(0)
+    assert not any("never retrieved" in str(ctx.get("message")) for ctx in errors)
+
+
+async def test_cancellation_during_timeout_cleanup_propagates_after_drain() -> None:
+    errors = _collect_loop_errors()
+    state: dict[str, Any] = {"release": asyncio.Event()}
+    outer = asyncio.ensure_future(wait_with_timeout(_slow_cleanup_inner(state), 0.01))
+    await _wait_until_async(lambda: state.get("cleanup_started"))
+    outer.cancel()  # external cancellation while the timeout drains
+    await asyncio.sleep(0)
+    assert not outer.done()
+    state["release"].set()
+    with pytest.raises(asyncio.CancelledError):
+        await outer
+    assert state.get("cleanup_finished") is True
+    gc.collect()
+    await asyncio.sleep(0)
+    assert not any("never retrieved" in str(ctx.get("message")) for ctx in errors)
+
+
+@pytest.mark.parametrize("timeout", [0, -1])
+async def test_non_positive_timeout_does_not_run_the_awaitable(timeout: float) -> None:
+    ran = []
+
+    async def inner() -> int:
+        ran.append(True)
+        return 1
+
+    with pytest.raises(asyncio.TimeoutError):
+        await wait_with_timeout(inner(), timeout)
+    assert ran == []
 
 
 def test_package_does_not_use_asyncio_wait_for() -> None:
