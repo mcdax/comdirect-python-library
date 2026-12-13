@@ -3,11 +3,15 @@
 import json
 import os
 from pathlib import Path
+from typing import Any
 
+import httpx
 import pytest
-from conftest import FakeComdirect, login
+from conftest import CLIENT_ID, CLIENT_SECRET, PASSWORD, USERNAME, FakeComdirect, login
 
 from comdirect_client import TokenStorageError, TokenStorageLockedError
+from comdirect_client import client as client_module
+from comdirect_client.client import ComdirectClient
 
 
 @pytest.fixture
@@ -21,6 +25,59 @@ async def test_two_clients_cannot_share_a_token_file(make_client, path: Path) ->
         make_client(token_storage_path=str(path))
     await first.close()
     make_client(token_storage_path=str(path))
+
+
+async def test_locked_token_file_does_not_leak_an_http_client(
+    make_client, path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = make_client(token_storage_path=str(path))
+    created: list[httpx.AsyncClient] = []
+    real = httpx.AsyncClient
+
+    def tracking(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        created.append(real(*args, **kwargs))
+        return created[-1]
+
+    monkeypatch.setattr(client_module.httpx, "AsyncClient", tracking)
+    with pytest.raises(TokenStorageLockedError):
+        ComdirectClient(CLIENT_ID, CLIENT_SECRET, USERNAME, PASSWORD, token_storage_path=str(path))
+    for http in created:  # pragma: no cover - only on regression
+        await http.aclose()
+    assert created == []  # no unclosed client was created
+    await first.close()
+
+
+async def test_failed_construction_releases_the_token_file_lock(
+    make_client, path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        raise RuntimeError("no HTTP client")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(client_module.httpx, "AsyncClient", broken)
+        with pytest.raises(RuntimeError, match="no HTTP client"):
+            ComdirectClient(
+                CLIENT_ID, CLIENT_SECRET, USERNAME, PASSWORD, token_storage_path=str(path)
+            )
+    make_client(token_storage_path=str(path))  # the lock was released
+
+
+async def test_own_http_client_is_untouched_when_the_token_file_is_locked(
+    make_client, path: Path
+) -> None:
+    first = make_client(token_storage_path=str(path))
+    async with httpx.AsyncClient() as own:
+        with pytest.raises(TokenStorageLockedError):
+            ComdirectClient(
+                CLIENT_ID,
+                CLIENT_SECRET,
+                USERNAME,
+                PASSWORD,
+                token_storage_path=str(path),
+                http_client=own,
+            )
+        assert not own.is_closed
+    await first.close()
 
 
 # ---------------------------------------------------------------------------

@@ -323,12 +323,16 @@ class ComdirectClient:
         self._logout_epoch = 0
         self._lifecycle: asyncio.Lock | None = None
 
-        self._owns_http_client = http_client is None
-        self._http_client = http_client or httpx.AsyncClient(timeout=self.timeout_seconds)
-
         # Lock before reading, so two instances never use one token file.
+        # Before creating our HTTP client: a locked file must not leak one.
         self._token_storage.acquire_lock()
-        self._try_restore_tokens()
+        try:
+            self._owns_http_client = http_client is None
+            self._http_client = http_client or httpx.AsyncClient(timeout=self.timeout_seconds)
+            self._try_restore_tokens()
+        except BaseException:
+            self._token_storage.release_lock()
+            raise
         logger.info("ComdirectClient initialized")
 
     def __repr__(self) -> str:

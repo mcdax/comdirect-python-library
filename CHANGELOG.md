@@ -182,6 +182,10 @@ First release after 0.1.0. Compared with the published 0.1.0 wheel:
   `close()` gets `AuthenticationError("Login aborted by logout()")` /
   `ClientClosedError` instead of a bare `CancelledError` (which now only
   means the caller itself was cancelled).
+- A client whose token file is locked by another instance
+  (`TokenStorageLockedError`) no longer leaves an unclosed `httpx.AsyncClient`
+  behind; the file lock is taken before the HTTP client is created. A
+  caller-supplied `http_client` is never touched.
 - Token file writes use a unique `mkstemp` temp file (`0600`), `fsync` and
   `os.replace` — no predictable `.tmp` name that could be pre-created as a
   symlink. Reads cannot block on a FIFO.
