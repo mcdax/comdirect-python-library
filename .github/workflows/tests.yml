@@ -42,8 +42,13 @@ jobs:
         run: poetry check --lock
 
       - name: Install dependencies
+        env:
+          PYTHON_PATH: ${{ steps.python.outputs.python-path }}
+        # Poetry's bundled virtualenv no longer creates Python 3.9
+        # environments, so create the venv with the target interpreter;
+        # Poetry uses an existing in-project .venv automatically.
         run: |
-          poetry env use "${{ steps.python.outputs.python-path }}"
+          "$PYTHON_PATH" -m venv .venv
           poetry install --no-interaction
 
       - name: Ruff
@@ -83,8 +88,13 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install dependencies
+        env:
+          PYTHON_PATH: ${{ steps.python.outputs.python-path }}
+        # Poetry's bundled virtualenv no longer creates Python 3.9
+        # environments, so create the venv with the target interpreter;
+        # Poetry uses an existing in-project .venv automatically.
         run: |
-          poetry env use "${{ steps.python.outputs.python-path }}"
+          "$PYTHON_PATH" -m venv .venv
           poetry install --no-interaction
 
       - name: Run tests with coverage
