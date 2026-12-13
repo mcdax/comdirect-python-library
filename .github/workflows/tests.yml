@@ -90,6 +90,56 @@ jobs:
         # fail when coverage drops below the threshold.
         run: poetry run pytest --cov --cov-report=term-missing
 
+  test-min-deps:
+    name: Test with minimum dependency versions (Python 3.11)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: poetry-python
+        with:
+          python-version: ${{ env.POETRY_PYTHON }}
+
+      - name: Install Poetry
+        run: pipx install --python "${{ steps.poetry-python.outputs.python-path }}" "poetry==${POETRY_VERSION}"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: python
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          poetry env use "${{ steps.python.outputs.python-path }}"
+          poetry install --no-interaction
+
+      - name: Downgrade runtime dependencies to their declared minimum
+        # Derived from [project].dependencies, so raising a lower bound in
+        # pyproject.toml is tested automatically.
+        run: |
+          poetry run python - > min-requirements.txt <<'PY'
+          import re
+          import tomllib
+
+          with open("pyproject.toml", "rb") as f:
+              deps = tomllib.load(f)["project"]["dependencies"]
+          for dep in deps:
+              m = re.fullmatch(r"([A-Za-z0-9_.-]+)\s*>=\s*([0-9][0-9.]*)\s*(,.*)?", dep)
+              if m is None:
+                  raise SystemExit(f"cannot derive a minimum version from {dep!r}")
+              print(f"{m[1]}=={m[2]}")
+          PY
+          cat min-requirements.txt
+          poetry run python -m pip install -r min-requirements.txt
+          poetry run python -m pip check
+          poetry run python -m pip list
+
+      - name: Run tests
+        run: poetry run pytest
+
   package:
     name: Build and smoke-test wheel
     runs-on: ubuntu-latest
