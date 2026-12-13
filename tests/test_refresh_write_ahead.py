@@ -2,7 +2,10 @@
 jobs from the token file and the capped retry block."""
 
 import asyncio
+import errno
 import json
+import os
+import stat
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -79,6 +82,35 @@ async def test_failed_write_ahead_sends_nothing(
     assert refreshes(fake) == 0
     assert client._unknown_generation is None  # nothing was sent
     assert client.is_authenticated()
+
+
+@pytest.mark.parametrize("code", [errno.EIO, errno.EINVAL])
+async def test_directory_fsync_error_during_write_ahead(
+    fake: FakeComdirect, make_client, tmp_path: Path, monkeypatch, code: int
+) -> None:
+    """EIO: the write-ahead mark may not be durable, so nothing is sent.
+    EINVAL (directory fsync not supported): the refresh goes ahead."""
+    path = tmp_path / "tokens.json"
+    client = make_client(token_storage_path=str(path))
+    await login(client)
+    await client._stop_refresh_task()
+    real_fsync = os.fsync
+
+    def fsync(fd: int) -> None:
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(code, os.strerror(code))
+        real_fsync(fd)
+
+    monkeypatch.setattr("comdirect_client.token_storage.os.fsync", fsync)
+    if code == errno.EIO:
+        with pytest.raises(TokenStorageError, match="Failed to save tokens"):
+            await client.refresh_token()
+        assert refreshes(fake) == 0
+        assert client._unknown_generation is None  # nothing was sent
+    else:
+        assert await client.refresh_token() is True
+        assert refreshes(fake) == 1
+        assert file_state(path)["refresh_token"] == client._refresh_token
 
 
 async def test_failed_write_ahead_blocks_the_background_loop(

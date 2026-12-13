@@ -35,8 +35,12 @@ File format (version 2)::
   client falls back to a fresh login, which then overwrites the file.
 * **Atomic, private writes** — a unique temp file is created next to the
   target with :func:`tempfile.mkstemp` (``O_EXCL``, mode ``0600``), written,
-  ``fsync``-ed and moved into place with :func:`os.replace`. A symlink at the
-  target path is replaced, never followed.
+  ``fsync``-ed and moved into place with :func:`os.replace`; then the
+  directory is ``fsync``-ed so the rename survives a crash. An I/O error of
+  that directory ``fsync`` fails the save (:class:`TokenStorageError`, so a
+  write-ahead fails and nothing is sent); only "not supported" (e.g.
+  ``EINVAL`` on some filesystems, no ``O_DIRECTORY`` on Windows) is
+  skipped. A symlink at the target path is replaced, never followed.
 * **Safe reads** (POSIX) — the file is opened with ``O_NOFOLLOW``. Files that
   are not regular files, are owned by another user, or are readable/writable
   by group/others are *not* loaded (warning, then fresh login). We
@@ -61,6 +65,7 @@ Tokens are stored in plain text — encrypt the containing volume if your
 threat model needs it.
 """
 
+import errno
 import hashlib
 import json
 import logging
@@ -245,6 +250,9 @@ class TokenPersistence:
                 os.fsync(f.fileno())
             os.replace(tmp_name, self.storage_path)
             tmp_name = None
+            # If this fails, the new content may already be visible but is
+            # not durable: report the save as failed (a write-ahead then
+            # sends nothing; its "unknown" mark on disk errs on the safe side).
             _fsync_directory(directory)
         except OSError as e:
             raise TokenStorageError(f"Failed to save tokens to {self.storage_path}: {e}") from e
@@ -414,17 +422,46 @@ def _as_utc(value: datetime) -> datetime:
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
 
 
+# errno values that mean "directories cannot be fsync-ed here" (the platform
+# or filesystem does not support it, e.g. EINVAL on some network/FUSE file
+# systems, EBADF where a read-only directory descriptor cannot be synced).
+# There is nothing more we could do, so these are skipped. Every other error
+# (EIO, ENOSPC, EROFS, EDQUOT, EACCES, ...) means the rename may not be
+# durable and is raised.
+_DIR_FSYNC_UNSUPPORTED = frozenset(
+    code
+    for code in (
+        errno.EINVAL,
+        errno.EBADF,
+        getattr(errno, "ENOTSUP", None),
+        getattr(errno, "EOPNOTSUPP", None),
+    )
+    if code is not None
+)
+
+
 def _fsync_directory(directory: Path) -> None:
-    """Best-effort fsync of the directory entry after ``os.replace``."""
-    if not hasattr(os, "O_DIRECTORY"):  # pragma: no cover - Windows
+    """fsync the directory after ``os.replace`` so the new entry is durable.
+
+    Raises :class:`OSError` on real I/O errors: a token file whose rename can
+    be lost in a crash could bring back an older state without the
+    write-ahead mark, so the save must fail. Only "not supported" is
+    ignored (see ``_DIR_FSYNC_UNSUPPORTED``).
+    """
+    if not hasattr(os, "O_DIRECTORY"):  # pragma: no cover - Windows: no directory fsync
         return
     try:
         fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-    except OSError:  # pragma: no cover - exotic filesystems
-        return
+    except OSError as e:
+        if e.errno in _DIR_FSYNC_UNSUPPORTED:
+            logger.debug("Directory fsync not supported here (errno %s)", e.errno)
+            return
+        raise
     try:
         os.fsync(fd)
-    except OSError:  # pragma: no cover
-        pass
+    except OSError as e:
+        if e.errno not in _DIR_FSYNC_UNSUPPORTED:
+            raise
+        logger.debug("Directory fsync not supported here (errno %s)", e.errno)
     finally:
         os.close(fd)

@@ -1,5 +1,6 @@
 """Token file: versioned/bound format, atomic private writes, safe reads, locking."""
 
+import errno
 import json
 import os
 import stat
@@ -247,6 +248,67 @@ def test_failed_write_keeps_previous_file(path: Path, monkeypatch) -> None:
     loaded = store(path).load_tokens()
     assert loaded is not None and loaded[0] == "old-a"
     assert sorted(f.name for f in path.parent.iterdir()) == ["tokens.json"]
+
+
+def fail_directory_fsync(monkeypatch, code: int) -> list[int]:
+    """Make ``os.fsync`` of directory descriptors fail with ``code``; file
+    fsyncs work. Returns the list of injected failures."""
+    real_fsync = os.fsync
+    injected: list[int] = []
+
+    def fsync(fd: int) -> None:
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            injected.append(code)
+            raise OSError(code, os.strerror(code))
+        real_fsync(fd)
+
+    monkeypatch.setattr("comdirect_client.token_storage.os.fsync", fsync)
+    return injected
+
+
+@pytest.mark.parametrize("code", [errno.EIO, errno.ENOSPC, errno.EROFS, errno.EDQUOT])
+def test_directory_fsync_io_error_fails_the_save(path: Path, monkeypatch, code: int) -> None:
+    """The rename may not survive a crash: the save must not report success."""
+    p = store(path)
+    p.save_tokens("old-a", "old-r", utc_now())
+    injected = fail_directory_fsync(monkeypatch, code)
+    with pytest.raises(TokenStorageError, match="Failed to save tokens"):
+        p.save_tokens("new-a", "new-r", utc_now(), refresh_outcome_unknown=True)
+    assert injected == [code]
+    assert p.last_refresh_outcome_unknown is False  # not recorded as saved
+    assert sorted(f.name for f in path.parent.iterdir()) == ["tokens.json"]  # no temp left
+
+
+@pytest.mark.parametrize(
+    "code", sorted({errno.EINVAL, errno.EBADF, errno.ENOTSUP, errno.EOPNOTSUPP})
+)
+def test_directory_fsync_not_supported_is_skipped(path: Path, monkeypatch, code: int) -> None:
+    injected = fail_directory_fsync(monkeypatch, code)
+    p = store(path)
+    p.save_tokens("a", "r", utc_now(), refresh_outcome_unknown=True)
+    assert injected == [code]
+    assert p.last_refresh_outcome_unknown is True
+    loaded = store(path).load_tokens()
+    assert loaded is not None and loaded[0] == "a"
+
+
+@pytest.mark.parametrize(
+    ("code", "fails"), [(errno.EIO, True), (errno.EACCES, True), (errno.EINVAL, False)]
+)
+def test_directory_open_error_for_fsync(path: Path, monkeypatch, code: int, fails: bool) -> None:
+    real_open = os.open
+
+    def open_(target, flags, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if flags & os.O_DIRECTORY:
+            raise OSError(code, os.strerror(code))
+        return real_open(target, flags, *args, **kwargs)
+
+    monkeypatch.setattr("comdirect_client.token_storage.os.open", open_)
+    if fails:
+        with pytest.raises(TokenStorageError):
+            store(path).save_tokens("a", "r", utc_now())
+    else:
+        store(path).save_tokens("a", "r", utc_now())
 
 
 # ---------------------------------------------------------------------------
