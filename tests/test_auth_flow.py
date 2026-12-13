@@ -626,7 +626,7 @@ async def test_approval_after_a_blocked_event_loop_is_not_accepted(
     fake: FakeComdirect, make_client
 ) -> None:
     """A poll that blocks the event loop past the deadline cannot be
-    cancelled by ``wait_for``; its answer must still be rejected."""
+    cancelled by the timeout; its answer must still be rejected."""
     import time
 
     def blocking_approval(request: httpx.Request) -> httpx.Response:

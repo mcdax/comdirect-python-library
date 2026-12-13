@@ -78,7 +78,6 @@ from typing import Any, TypeVar
 import httpx
 
 from comdirect_client import http_api
-from comdirect_client._compat import wait_with_timeout
 from comdirect_client._redact import mask
 from comdirect_client.auth_flow import (
     DEFAULT_POLL_INTERVAL_SECONDS,
@@ -1482,10 +1481,12 @@ class ComdirectClient:
             if delay is None or delay > 0:
                 timeout = None if delay is None else min(delay, 3600.0)
                 try:
-                    # Not asyncio.wait_for: on Python <= 3.11 it loses the
+                    # Not asyncio.wait_for: on Python 3.11 it loses the
                     # cancellation from close()/logout() if the wakeup fires
-                    # in the same iteration (see comdirect_client._compat).
-                    await wait_with_timeout(wakeup.wait(), timeout)
+                    # in the same iteration. asyncio.timeout() runs the wait
+                    # in this task, so a cancellation always arrives.
+                    async with asyncio.timeout(timeout):
+                        await wakeup.wait()
                 except TimeoutError:
                     pass
                 continue

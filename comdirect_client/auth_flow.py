@@ -23,7 +23,6 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from comdirect_client import http_api
-from comdirect_client._compat import wait_with_timeout
 from comdirect_client._redact import mask
 from comdirect_client.exceptions import (
     AuthenticationError,
@@ -203,8 +202,8 @@ async def _wait_for_push_tan(
     firing), so neither a hanging request nor an approval arriving after
     the deadline is accepted. A cancellation (``close()``/``logout()``)
     always stops the flow, even if a poll answered in the same moment
-    (:func:`~comdirect_client._compat.wait_with_timeout`, not
-    ``asyncio.wait_for``).
+    (``asyncio.timeout``, not ``asyncio.wait_for``, which loses such a
+    cancellation on Python 3.11).
     """
     logger.info("Waiting for push-TAN approval (timeout: %ss)", timeout_seconds)
     await _notify_tan_status(
@@ -226,17 +225,19 @@ async def _wait_for_push_tan(
         remaining = deadline - _monotonic()
         if remaining <= 0:
             break
+        deadline_guard = asyncio.timeout(remaining)
+        status: str | None
         try:
-            status: str | None = await wait_with_timeout(
-                http_api.poll_tan_status(
+            async with deadline_guard:
+                status = await http_api.poll_tan_status(
                     ctx,
                     access_token=access_token,
                     poll_url=poll_url,
                     timeout=min(request_timeout_seconds, remaining),
-                ),
-                timeout=remaining,
-            )
+                )
         except TimeoutError:
+            if not deadline_guard.expired():
+                raise  # pragma: no cover - not raised by poll_tan_status
             break  # the TAN deadline passed while the poll was in flight
         except RateLimitError as e:
             logger.warning("TAN status poll rate limited; backing off")

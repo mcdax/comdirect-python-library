@@ -198,7 +198,7 @@ First release after 0.1.0. Compared with the published 0.1.0 wheel:
 - `logout()`/`close()` no longer hang on Python 3.11 when the cancelled
   background loop was woken, or a TAN poll answered, in the same moment:
   `asyncio.wait_for` there loses the cancellation (fixed in 3.12); the
-  library uses a cancellation-safe timeout instead.
+  library uses `asyncio.timeout()` instead.
 - `401` responses trigger exactly one coordinated refresh and one retry.
 - Concurrent requests share a single refresh; a refresh scheduled for tokens
   that a login replaced meanwhile sends nothing, and its result is never
