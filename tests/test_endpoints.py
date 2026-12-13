@@ -564,7 +564,7 @@ async def test_logout_revokes_and_clears(fake: FakeComdirect, make_client, tmp_p
     assert revoke.headers["authorization"] == f"Bearer {token}"
     assert not client.is_authenticated()
     assert not path.exists()
-    assert client._refresh_task is None
+    assert client._refresh_task is None or client._refresh_task.done()
     # Client is reusable after logout.
     await login(client)
 
@@ -597,7 +597,7 @@ async def test_close_is_idempotent_and_keeps_tokens(fake, make_client, tmp_path)
     await client.close()
     await client.close()
     assert path.exists()
-    assert client._refresh_task is None
+    assert client._refresh_task is None or client._refresh_task.done()
 
 
 async def test_close_does_not_close_injected_http_client(make_client) -> None:
