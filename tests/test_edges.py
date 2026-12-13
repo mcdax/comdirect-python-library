@@ -1,14 +1,17 @@
-"""Small edge cases of validation helpers and refresh guards."""
+"""Small edge cases of validation helpers, httpx error mapping and refresh guards."""
 
 import httpx
 import pytest
-from conftest import AUTH_ID, FakeComdirect, json_response, login
+from conftest import AUTH_ID, FakeComdirect, json_response, login, settle_callbacks
+from test_lifecycle import expire_now, refreshes
 
 from comdirect_client import (
     AuthenticationError,
+    RefreshOutcomeUnknownError,
     ResponseFormatError,
     TokenExpiredError,
     TokenStorageError,
+    TransportError,
 )
 from comdirect_client._redact import mask
 from comdirect_client.http_api import oauth_error_code, parse_token_response
@@ -125,3 +128,82 @@ async def test_get_order_requires_an_object(fake: FakeComdirect, make_client) ->
     fake.push("GET /api/brokerage/v3/orders/ORDER1", json_response(200, ["x"]))
     with pytest.raises(ResponseFormatError):
         await client.get_order("ORDER1")
+
+
+# ---------------------------------------------------------------------------
+# httpx errors outside TransportError, refresh classification
+# ---------------------------------------------------------------------------
+
+BALANCES = "GET /api/banking/clients/user/v2/accounts/balances"
+
+
+class _BrokenGzip(httpx.AsyncByteStream):
+    async def __aiter__(self):
+        yield b"this is not gzip"
+
+
+def broken_gzip(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        200,
+        headers={"content-encoding": "gzip", "content-type": "application/json"},
+        stream=_BrokenGzip(),
+    )
+
+
+async def test_undecodable_refresh_answer_is_an_unknown_outcome(
+    fake: FakeComdirect, make_client
+) -> None:
+    client = make_client()
+    await login(client)
+    await client._stop_refresh_task()
+    old_refresh = client._refresh_token
+    fake.push("refresh", broken_gzip)
+    expire_now(client)
+    with pytest.raises(RefreshOutcomeUnknownError):
+        await client.get_account_balances()
+    with pytest.raises(RefreshOutcomeUnknownError):
+        await client.get_account_balances()
+    assert refreshes(fake) == 1
+    assert client._refresh_token == old_refresh
+
+
+async def test_undecodable_api_answer_is_a_response_format_error(
+    fake: FakeComdirect, make_client
+) -> None:
+    client = make_client()
+    await login(client)
+    fake.push(BALANCES, broken_gzip)
+    with pytest.raises(ResponseFormatError):
+        await client.get_account_balances()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [httpx.TooManyRedirects("r"), httpx.RequestError("r"), httpx.StreamConsumed()],
+    ids=["too-many-redirects", "request-error", "stream-error"],
+)
+async def test_other_httpx_errors_are_mapped(fake: FakeComdirect, make_client, error) -> None:
+    client = make_client()
+    await login(client)
+    fake.push(BALANCES, error)
+    with pytest.raises(TransportError) as exc:
+        await client.get_account_balances()
+    assert exc.value.request_sent is True
+
+
+# ---------------------------------------------------------------------------
+# Refresh classification and backoff
+# ---------------------------------------------------------------------------
+
+
+async def test_400_invalid_token_on_refresh_drops_tokens(fake: FakeComdirect, make_client) -> None:
+    reasons: list[str] = []
+    client = make_client(reauth_callback=reasons.append)
+    await login(client)
+    await client._stop_refresh_task()
+    fake.push("refresh", json_response(400, {"error": "invalid_token"}))
+    with pytest.raises(TokenExpiredError):
+        await client._refresh(client._token_generation, force=True)
+    assert not client.is_authenticated()
+    await settle_callbacks(client)
+    assert reasons == ["token_refresh_failed"]

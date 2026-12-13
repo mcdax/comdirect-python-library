@@ -223,6 +223,11 @@ async def send(
 
     Exception messages deliberately contain only the operation name and the
     httpx exception class — never the URL (account ids) or the body.
+
+    Every ``httpx.HTTPError`` (and ``httpx.StreamError``) is mapped: an
+    undecodable body (``DecodingError``, e.g. broken gzip) is a
+    :class:`ResponseFormatError`; everything else a :class:`TransportError`,
+    with ``request_sent=False`` only for connect errors/timeouts.
     """
     # Never follow redirects: a 3xx is not a success, and following it could
     # carry the bearer token to another location.
@@ -245,6 +250,10 @@ async def send(
     except httpx.TransportError as e:
         sent = not isinstance(e, httpx.ConnectError)
         raise TransportError(f"{what} failed ({type(e).__name__})", request_sent=sent) from e
+    except httpx.DecodingError as e:
+        raise ResponseFormatError(f"{what}: undecodable response body") from e
+    except (httpx.HTTPError, httpx.StreamError) as e:
+        raise TransportError(f"{what} failed ({type(e).__name__})", request_sent=True) from e
 
 
 def parse_business_messages(response: httpx.Response) -> list[BusinessMessage]:
@@ -594,9 +603,11 @@ async def oauth_refresh(
     Neither the PDF nor the Swagger documents the refresh error answers, so
     the mapping follows RFC 6749 §5.2 / RFC 6750 §3.1:
 
-    * ``400``/``401`` with ``invalid_grant``, and ``401`` with
-      ``invalid_token`` or without an error code → :class:`TokenExpiredError`
-      (the refresh token is dead; the client drops it).
+    * ``400``/``401`` with ``invalid_grant`` or ``invalid_token``, and
+      ``401`` without an error code → :class:`TokenExpiredError` (the refresh
+      token is dead; the client drops it). ``invalid_token`` is accepted with
+      ``400`` too because it has been reported in practice for refreshes.
+      ``403`` is not treated as a rejection.
     * ``400``/``401`` with any other error (``invalid_client``,
       ``unauthorized_client``, ``invalid_request``, ...) or ``400`` without
       code → :class:`AuthenticationError`: the request or the client
@@ -628,7 +639,7 @@ async def oauth_refresh(
         code = oauth_error_code(response)
         messages = parse_business_messages(response)
         detail = f"HTTP {status}, {code}" if code else f"HTTP {status}"
-        if code == "invalid_grant" or (status == 401 and code in (None, "invalid_token")):
+        if code in ("invalid_grant", "invalid_token") or (status == 401 and code is None):
             raise TokenExpiredError(
                 f"Refresh token rejected ({detail})", status_code=status, messages=messages
             )
