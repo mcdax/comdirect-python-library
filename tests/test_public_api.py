@@ -17,7 +17,6 @@ from comdirect_client.exceptions import (
     NetworkTimeoutError,
     NotFoundError,
     RateLimitError,
-    RefreshOutcomeUnknownError,
     ResponseFormatError,
     ServerError,
     SessionActivationError,
@@ -299,7 +298,6 @@ def test_parse_retry_after_http_date_in_future() -> None:
         ValidationError,
         ServerError,
         TokenStorageError,
-        RefreshOutcomeUnknownError,
         ClientClosedError,
     ],
 )
@@ -316,7 +314,8 @@ def test_every_exported_exception_is_documented_in_the_hierarchy() -> None:
         if isinstance(getattr(comdirect_client, name), type)
         and issubclass(getattr(comdirect_client, name), ComdirectAPIError)
     }
-    assert {"RefreshOutcomeUnknownError", "ClientClosedError"} <= exported
+    assert {"ClientClosedError", "TokenStorageLockedError"} <= exported
+    assert "RefreshOutcomeUnknownError" not in exported
     for name in exported:
         assert name in (exceptions.__doc__ or ""), name
 

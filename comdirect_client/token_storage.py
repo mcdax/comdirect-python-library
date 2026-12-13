@@ -9,20 +9,11 @@ File format (version 2)::
       "access_token": "...",
       "refresh_token": "...",
       "token_expiry": "2026-04-11T18:47:05.329571+00:00",
-      "token_lifetime": 599,
-      "refresh_outcome_unknown": false,
-      "refresh_not_before": null
+      "token_lifetime": 599
     }
 
-* **Refresh state** — ``refresh_outcome_unknown`` (the last refresh of this
-  refresh token may have been processed; the client does not resend it
-  automatically) and ``refresh_not_before`` (UTC end of the shared retry
-  block, e.g. from ``Retry-After``) survive a restart. Both are optional:
-  files without them load with ``false`` / ``null``. Any other value than
-  a missing field or ``false`` (also ``null``) counts as ``true`` (never
-  resend by accident); a malformed ``refresh_not_before`` is ignored.
-  :class:`~comdirect_client.ComdirectClient` writes ``true`` *before* it
-  sends a refresh (write-ahead), so a crash mid-refresh is recognized.
+* **Unknown fields** are ignored when loading (e.g. ``refresh_outcome_unknown``
+  / ``refresh_not_before`` written by pre-release builds of 0.2.0).
 * **Ranges** — ``token_expiry`` is normalized to UTC and must lie between
   1970 and 9000 (else the file counts as corrupt); a ``token_lifetime``
   outside 1..86400 s (the bound for ``expires_in``) is dropped.
@@ -36,11 +27,10 @@ File format (version 2)::
 * **Atomic, private writes** — a unique temp file is created next to the
   target with :func:`tempfile.mkstemp` (``O_EXCL``, mode ``0600``), written,
   ``fsync``-ed and moved into place with :func:`os.replace`; then the
-  directory is ``fsync``-ed so the rename survives a crash. An I/O error of
-  that directory ``fsync`` fails the save (:class:`TokenStorageError`, so a
-  write-ahead fails and nothing is sent); only "not supported" (e.g.
-  ``EINVAL`` on some filesystems, no ``O_DIRECTORY`` on Windows) is
-  skipped. A symlink at the target path is replaced, never followed.
+  directory is ``fsync``-ed (best effort) so the rename survives a crash.
+  Losing it would only bring back the previous, already rotated tokens,
+  which costs one new login. A symlink at the target path is replaced,
+  never followed.
 * **Safe reads** (POSIX) — the file is opened with ``O_NOFOLLOW``. Files that
   are not regular files, are owned by another user, or are readable/writable
   by group/others are *not* loaded (warning, then fresh login). We
@@ -65,7 +55,6 @@ Tokens are stored in plain text — encrypt the containing volume if your
 threat model needs it.
 """
 
-import errno
 import hashlib
 import json
 import logging
@@ -124,11 +113,8 @@ class TokenPersistence:
         self.storage_path: Path | None = None
         self._binding = binding
         self._lock_file: IO[bytes] | None = None
-        # Lifetime (expires_in) and refresh state of the most recently
-        # loaded/saved token (see module docstring).
+        # Lifetime (expires_in) of the most recently loaded/saved token.
         self.last_token_lifetime: int | None = None
-        self.last_refresh_outcome_unknown = False
-        self.last_refresh_not_before: datetime | None = None
         if storage_path is None:
             return
 
@@ -215,8 +201,6 @@ class TokenPersistence:
         token_expiry: datetime,
         *,
         token_lifetime: int | None = None,
-        refresh_outcome_unknown: bool = False,
-        refresh_not_before: datetime | None = None,
     ) -> None:
         """Write tokens atomically with mode ``0600``. No-op if disabled."""
         if self.storage_path is None:
@@ -230,10 +214,6 @@ class TokenPersistence:
             "refresh_token": refresh_token,
             "token_expiry": token_expiry.isoformat(),
             "token_lifetime": token_lifetime,
-            "refresh_outcome_unknown": bool(refresh_outcome_unknown),
-            "refresh_not_before": (
-                _as_utc(refresh_not_before).isoformat() if refresh_not_before else None
-            ),
         }
         payload = json.dumps(document).encode("utf-8")
         directory = self.storage_path.parent
@@ -248,9 +228,6 @@ class TokenPersistence:
                 os.fsync(f.fileno())
             os.replace(tmp_name, self.storage_path)
             tmp_name = None
-            # If this fails, the new content may already be visible but is
-            # not durable: report the save as failed (a write-ahead then
-            # sends nothing; its "unknown" mark on disk errs on the safe side).
             _fsync_directory(directory)
         except OSError as e:
             raise TokenStorageError(f"Failed to save tokens to {self.storage_path}: {e}") from e
@@ -261,8 +238,6 @@ class TokenPersistence:
                 except OSError:
                     pass
         self.last_token_lifetime = token_lifetime
-        self.last_refresh_outcome_unknown = bool(refresh_outcome_unknown)
-        self.last_refresh_not_before = refresh_not_before
         logger.debug("Tokens saved to %s", self.storage_path.name)
 
     def load_tokens(self) -> tuple[str, str, datetime] | None:
@@ -272,9 +247,8 @@ class TokenPersistence:
         or the file must not be used (outdated format, other binding, unsafe
         permissions/owner). Returns ``(access_token, refresh_token,
         token_expiry)`` even for expired tokens — the refresh token may still
-        be valid; lifetime and refresh state are left in the ``last_*``
-        attributes. Raises :class:`TokenStorageError` for corrupt or unreadable
-        files.
+        be valid; the lifetime is left in :attr:`last_token_lifetime`.
+        Raises :class:`TokenStorageError` for corrupt or unreadable files.
         """
         if self.storage_path is None:
             return None
@@ -330,14 +304,6 @@ class TokenPersistence:
             and 0 < lifetime <= _MAX_LIFETIME
             else None
         )
-        # Only a missing field or ``false`` is a known outcome (module docstring).
-        self.last_refresh_outcome_unknown = data.get("refresh_outcome_unknown", False) is not False
-        try:
-            self.last_refresh_not_before = _as_utc(
-                datetime.fromisoformat(data["refresh_not_before"])
-            )
-        except (KeyError, TypeError, ValueError):
-            self.last_refresh_not_before = None
 
         if token_expiry <= datetime.now(UTC):
             logger.info("Loaded access token is expired; the refresh token may still be valid")
@@ -420,46 +386,16 @@ def _as_utc(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value
 
 
-# errno values that mean "directories cannot be fsync-ed here" (the platform
-# or filesystem does not support it, e.g. EINVAL on some network/FUSE file
-# systems, EBADF where a read-only directory descriptor cannot be synced).
-# There is nothing more we could do, so these are skipped. Every other error
-# (EIO, ENOSPC, EROFS, EDQUOT, EACCES, ...) means the rename may not be
-# durable and is raised.
-_DIR_FSYNC_UNSUPPORTED = frozenset(
-    code
-    for code in (
-        errno.EINVAL,
-        errno.EBADF,
-        getattr(errno, "ENOTSUP", None),
-        getattr(errno, "EOPNOTSUPP", None),
-    )
-    if code is not None
-)
-
-
 def _fsync_directory(directory: Path) -> None:
-    """fsync the directory after ``os.replace`` so the new entry is durable.
-
-    Raises :class:`OSError` on real I/O errors: a token file whose rename can
-    be lost in a crash could bring back an older state without the
-    write-ahead mark, so the save must fail. Only "not supported" is
-    ignored (see ``_DIR_FSYNC_UNSUPPORTED``).
-    """
-    if not hasattr(os, "O_DIRECTORY"):  # pragma: no cover - Windows: no directory fsync
+    """Best-effort ``fsync`` of the directory after ``os.replace`` (module
+    docstring); not available on Windows and on some filesystems."""
+    if not hasattr(os, "O_DIRECTORY"):  # pragma: no cover - Windows
         return
     try:
         fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
     except OSError as e:
-        if e.errno in _DIR_FSYNC_UNSUPPORTED:
-            logger.debug("Directory fsync not supported here (errno %s)", e.errno)
-            return
-        raise
-    try:
-        os.fsync(fd)
-    except OSError as e:
-        if e.errno not in _DIR_FSYNC_UNSUPPORTED:
-            raise
-        logger.debug("Directory fsync not supported here (errno %s)", e.errno)
-    finally:
-        os.close(fd)
+        logger.debug("Directory fsync failed or not supported (errno %s)", e.errno)

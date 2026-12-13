@@ -8,9 +8,11 @@ import pytest
 from conftest import ACCOUNT_ID, FakeComdirect, json_response, login, settle_callbacks
 
 from comdirect_client import (
+    NetworkTimeoutError,
     RateLimitError,
-    RefreshOutcomeUnknownError,
+    ServerError,
     TokenExpiredError,
+    TransportError,
 )
 
 BALANCES = "GET /api/banking/clients/user/v2/accounts/balances"
@@ -136,16 +138,23 @@ async def test_reauth_callback_can_log_in_again_without_losing_new_tokens(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "first_failure",
-    [
-        httpx.ConnectError("refused"),
-        httpx.ConnectTimeout("connect timeout"),
-        json_response(429, {}, {"Retry-After": "0"}),
-        json_response(429, {}),
-    ],
-)
-async def test_safe_transient_refresh_failures_are_retried(
+TRANSIENT_FAILURES = [
+    httpx.ConnectError("refused"),
+    httpx.ConnectTimeout("connect timeout"),
+    httpx.ReadTimeout("read timeout"),
+    httpx.RemoteProtocolError("eof"),
+    json_response(500, {}),
+    json_response(502, {}),
+    json_response(503, {}),
+    json_response(408, {}),
+    json_response(429, {}, {"Retry-After": "0"}),
+    json_response(429, {}),
+    json_response(200, {"access_token": "x", "token_type": "bearer"}),  # malformed 200
+]
+
+
+@pytest.mark.parametrize("first_failure", TRANSIENT_FAILURES)
+async def test_transient_refresh_failures_are_retried(
     fake: FakeComdirect, make_client, first_failure
 ) -> None:
     client = make_client()
@@ -153,42 +162,80 @@ async def test_safe_transient_refresh_failures_are_retried(
     fake.push("refresh", first_failure)
     assert await client.refresh_token() is True
     assert refreshes(fake) == 2
+    assert client._refresh_token in fake.refresh_tokens
 
 
-@pytest.mark.parametrize(
-    "failure",
-    [
-        httpx.ReadTimeout("read timeout"),
-        httpx.RemoteProtocolError("eof"),
-        json_response(500, {}),
-        json_response(502, {}),
-        json_response(503, {}),
-    ],
-)
-async def test_possibly_processed_refresh_is_not_retried(
-    fake: FakeComdirect, make_client, failure
+async def test_retry_of_a_processed_refresh_is_rejected_and_drops_tokens(
+    fake: FakeComdirect, make_client
+) -> None:
+    """The server rotated the tokens, but the answer was lost. The retry
+    resends the used refresh token: 400 invalid_grant, same end state as a
+    rejected refresh token (live: nothing else breaks)."""
+    reasons: list[str] = []
+    client = make_client(reauth_callback=reasons.append)
+    await login(client)
+
+    def processed_then_lost(request: httpx.Request) -> httpx.Response:
+        fake.refresh_tokens.clear()
+        fake.issue_banking_tokens(rotate=True)
+        raise httpx.ReadTimeout("answer lost")
+
+    fake.push("refresh", processed_then_lost)
+    assert await client.refresh_token() is False
+    assert refreshes(fake) == 2
+    assert not client.is_authenticated()
+    await settle_callbacks(client)
+    assert reasons == ["token_refresh_failed"]
+
+
+async def test_retry_waits_for_retry_after(fake: FakeComdirect, make_client, monkeypatch) -> None:
+    sleeps: list[float] = []
+    real_sleep = asyncio.sleep
+
+    async def recording_sleep(delay: float) -> None:
+        sleeps.append(delay)
+        await real_sleep(0)
+
+    client = make_client()
+    await login(client)
+    await stop_background(client)
+    monkeypatch.setattr("comdirect_client.client.asyncio.sleep", recording_sleep)
+    fake.push("refresh", json_response(429, {}, {"Retry-After": "7"}), json_response(503, {}))
+    assert await client.refresh_token() is True
+    assert sleeps[:2] == [7.0, 0.002]  # Retry-After, then the doubled base delay
+    assert refreshes(fake) == 3
+
+
+async def test_retry_count_is_bounded_and_pauses_everyone(fake: FakeComdirect, make_client) -> None:
+    client = make_client()
+    await login(client)
+    await stop_background(client)
+    fake.push("refresh", *[json_response(503, {}) for _ in range(10)])
+    assert await client.refresh_token() is False
+    assert refreshes(fake) == 3  # 1 + 2 retries
+    assert client.is_authenticated()  # tokens kept
+    # Paused: neither refresh_token() nor a request sends another refresh.
+    assert await client.refresh_token() is False
+    expire_now(client)
+    with pytest.raises(ServerError, match="paused"):
+        await client.get_account_balances()
+    assert refreshes(fake) == 3
+
+
+async def test_pause_after_a_timeout_keeps_the_transport_error_type(
+    fake: FakeComdirect, make_client
 ) -> None:
     client = make_client()
     await login(client)
-    old_refresh = client._refresh_token
-    fake.push("refresh", failure)
+    await stop_background(client)
+    fake.push("refresh", *[httpx.ReadTimeout("t") for _ in range(3)])
     expire_now(client)
-    with pytest.raises(RefreshOutcomeUnknownError) as exc:
+    with pytest.raises(NetworkTimeoutError):
         await client.get_account_balances()
-    assert exc.value.__cause__ is not None
-    assert refreshes(fake) == 1
-    # Tokens are kept: the failure was not a rejection.
-    assert client._refresh_token == old_refresh
-    assert client.is_authenticated()
-
-
-async def test_retry_count_is_bounded(fake: FakeComdirect, make_client) -> None:
-    client = make_client()
-    await login(client)
-    fake.push("refresh", *[httpx.ConnectError("refused") for _ in range(10)])
-    assert await client.refresh_token() is False
-    assert refreshes(fake) == 3  # 1 + 2 retries
-    assert client.is_authenticated()
+    with pytest.raises(TransportError, match="paused") as exc:
+        await client.get_account_balances()
+    assert exc.value.request_sent is False
+    assert refreshes(fake) == 3
 
 
 async def test_long_retry_after_is_not_waited_for(fake: FakeComdirect, make_client) -> None:
@@ -202,15 +249,6 @@ async def test_long_retry_after_is_not_waited_for(fake: FakeComdirect, make_clie
     assert refreshes(fake) == 1
 
 
-async def test_malformed_refresh_response_keeps_tokens(fake: FakeComdirect, make_client) -> None:
-    client = make_client()
-    await login(client)
-    fake.push("refresh", json_response(200, {"access_token": "x", "token_type": "bearer"}))
-    assert await client.refresh_token() is False
-    assert client.is_authenticated()
-    assert refreshes(fake) == 1
-
-
 async def test_transient_refresh_failure_uses_still_valid_token(
     fake: FakeComdirect, make_client
 ) -> None:
@@ -218,9 +256,10 @@ async def test_transient_refresh_failure_uses_still_valid_token(
     await login(client)
     await stop_background(client)
     expire_soon(client, 60)  # inside the 120 s threshold but still valid
-    fake.push("refresh", json_response(500, {}))
+    fake.push("refresh", *[json_response(500, {}) for _ in range(3)])
     balances = await client.get_account_balances()
     assert len(balances) == 1
+    assert refreshes(fake) == 3
 
 
 # ---------------------------------------------------------------------------
@@ -265,6 +304,55 @@ async def test_401_with_rejected_refresh_drops_tokens(fake: FakeComdirect, make_
     with pytest.raises(TokenExpiredError, match="Not authenticated"):
         await client.get_account_balances()
     assert len(fake.requests) == n
+
+
+async def test_request_that_raced_a_refresh_repeats_with_the_new_token(
+    fake: FakeComdirect, make_client
+) -> None:
+    """Live: a refresh invalidates all older access tokens. Request A was sent
+    with generation N; a refresh to N+1 completes while A is in flight; A gets
+    401 and repeats with the N+1 token without refreshing again."""
+    client = make_client()
+    await login(client)
+    await stop_background(client)
+    old_token = client._access_token
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_balances(request: httpx.Request) -> httpx.Response:
+        started.set()
+        await release.wait()
+        if fake._bearer(request) not in fake.access_tokens:  # checked on arrival
+            return httpx.Response(401)
+        return fake._api(request)
+
+    fake.push(BALANCES, slow_balances)
+    request_a = asyncio.ensure_future(client.get_account_balances())
+    await started.wait()
+    assert await client.refresh_token() is True  # N -> N+1
+    assert old_token not in fake.access_tokens
+    release.set()
+    assert len(await request_a) == 1
+    assert refreshes(fake) == 1  # no second refresh
+    sent = [r for r in fake.requests if r.url.path.endswith("/accounts/balances")]
+    assert [r.headers["authorization"] for r in sent] == [
+        f"Bearer {old_token}",
+        f"Bearer {client._access_token}",
+    ]
+
+
+async def test_old_access_token_is_rejected_after_a_refresh(
+    fake: FakeComdirect, make_client
+) -> None:
+    client = make_client()
+    await login(client)
+    old_token = client._access_token
+    assert await client.refresh_token() is True
+    response = await client._http_client.get(
+        "https://api.comdirect.de/api/banking/clients/user/v2/accounts/balances",
+        headers={"Authorization": f"Bearer {old_token}"},
+    )
+    assert response.status_code == 401 and response.content == b""
+    assert len(await client.get_account_balances()) == 1
 
 
 async def test_concurrent_401s_share_one_refresh(fake: FakeComdirect, make_client) -> None:
@@ -369,19 +457,30 @@ async def test_background_refresh_runs_after_login(fake: FakeComdirect, make_cli
     await wait_for(lambda: refreshes(fake) >= 1)
 
 
-async def test_background_refresh_survives_unsent_transport_errors(
+async def test_background_refresh_retries_transient_errors(
     fake: FakeComdirect, make_client
 ) -> None:
-    """Connect errors cannot have reached the server, so they are retried.
-    (A read timeout is never resent — see test_lifecycle.py.)"""
     client = make_client()
     await login(client)
     await stop_background(client)
-    fake.push("refresh", httpx.ConnectError("refused"), httpx.ConnectTimeout("t"))
+    fake.push("refresh", httpx.ConnectError("refused"), httpx.ReadTimeout("t"))
     expire_now(client)
     client._start_refresh_task()
     await wait_for(lambda: refreshes(fake) >= 3 and client._refresh_token in fake.refresh_tokens)
     assert client._refresh_task is not None and not client._refresh_task.done()
+
+
+async def test_background_refresh_pauses_and_recovers(fake: FakeComdirect, make_client) -> None:
+    """After the retries are used up the loop pauses (tokens kept), then tries
+    again with fresh retries."""
+    client = make_client()
+    await login(client)
+    await stop_background(client)
+    fake.push("refresh", *[json_response(503, {}) for _ in range(4)])
+    expire_now(client)
+    client._start_refresh_task()
+    await wait_for(lambda: refreshes(fake) == 5 and client._refresh_token in fake.refresh_tokens)
+    assert client._refresh_failures == 0  # new tokens end the pause
 
 
 async def test_background_refresh_idles_after_rejection(fake: FakeComdirect, make_client) -> None:

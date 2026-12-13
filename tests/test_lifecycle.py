@@ -1,5 +1,5 @@
-"""Lifecycle races: single-flight refresh, close, logout, uncertain refresh
-outcomes, the background loop and the reauth callback contract."""
+"""Lifecycle races: single-flight refresh, close, logout, refresh pauses,
+the background loop and the reauth callback contract."""
 
 import asyncio
 import urllib.parse
@@ -15,7 +15,6 @@ from comdirect_client import (
     ClientClosedError,
     ComdirectAPIError,
     RateLimitError,
-    RefreshOutcomeUnknownError,
     TokenExpiredError,
     TokenStorageError,
     TokenStorageLockedError,
@@ -150,57 +149,8 @@ async def test_close_persists_an_in_flight_rotation_before_releasing_the_file(
 
 
 # ---------------------------------------------------------------------------
-# H3 uncertain refresh outcome, shared retry block
+# H3 shared refresh pause
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "failure",
-    [
-        httpx.ReadTimeout("read timeout"),
-        httpx.RemoteProtocolError("eof"),
-        json_response(503, {}),
-        json_response(500, {}),
-        json_response(408, {}),
-        json_response(200, {"access_token": "x", "token_type": "bearer"}),
-    ],
-    ids=["read-timeout", "eof", "503", "500", "408", "malformed-200"],
-)
-async def test_uncertain_refresh_is_never_resent_automatically(
-    fake: FakeComdirect, make_client, failure
-) -> None:
-    reasons: list[str] = []
-    client = make_client(reauth_callback=reasons.append)
-    await login(client)
-    await client._stop_refresh_task()
-    old_refresh = client._refresh_token
-    fake.push("refresh", failure)
-    expire_now(client)
-    client._start_refresh_task()
-    with pytest.raises(RefreshOutcomeUnknownError):
-        await client.get_account_balances()
-    await asyncio.sleep(0.1)  # give the background loop every chance to resend
-    assert refreshes(fake) == 1
-    assert client._refresh_token == old_refresh  # kept, not dropped
-    await settle_callbacks(client)
-    assert reasons == ["refresh_outcome_unknown"]
-    # Further requests fail fast without sending the token again.
-    with pytest.raises(RefreshOutcomeUnknownError):
-        await client.get_account_balances()
-    assert refreshes(fake) == 1
-
-
-async def test_explicit_refresh_token_may_resend_after_uncertain_outcome(
-    fake: FakeComdirect, make_client
-) -> None:
-    client = make_client()
-    await login(client)
-    await client._stop_refresh_task()
-    fake.push("refresh", httpx.ReadTimeout("t"))  # server did not process it
-    assert await client.refresh_token() is False
-    assert await client.refresh_token() is True  # documented opt-in resend
-    assert refreshes(fake) == 2
-    await client.get_account_balances()
 
 
 async def test_retry_after_blocks_every_caller_including_the_loop(
@@ -631,3 +581,41 @@ async def test_missing_reauth_callback_is_logged(fake: FakeComdirect, make_clien
     fake.refresh_tokens.clear()
     assert await client.refresh_token() is False
     assert "no callback registered" in caplog.text
+
+
+async def test_close_aborting_a_retry_wait_reports_the_last_failure(
+    fake: FakeComdirect, make_client, monkeypatch
+) -> None:
+    from comdirect_client import TransportError
+    from comdirect_client import client as client_module
+
+    monkeypatch.setattr(client_module, "_REFRESH_RETRY_BASE_DELAY", 10.0)
+    client = make_client(timeout_seconds=0.01)  # close() settles for 1.01 s
+    await login(client)
+    await client._stop_refresh_task()
+    fake.push("refresh", httpx.ConnectError("refused"))
+    refresh = asyncio.ensure_future(client._refresh(client._token_generation, force=True))
+    await asyncio.sleep(0.01)  # first attempt failed, waiting 10 s to retry
+    await asyncio.wait_for(client.close(), 3)
+    with pytest.raises(TransportError) as exc:
+        await refresh
+    assert exc.value.request_sent is False
+    assert refreshes(fake) == 1
+
+
+async def test_failure_of_a_superseded_refresh_does_not_pause(
+    fake: FakeComdirect, make_client
+) -> None:
+    client = make_client()
+    await login(client)
+    await client._stop_refresh_task()
+    gate = asyncio.Event()
+    fake.refresh_gate = gate
+    fake.push("refresh", json_response(401, {"error": "invalid_client"}))
+    refresh = asyncio.ensure_future(client.refresh_token())
+    await asyncio.sleep(0.01)
+    apply_new_login(client, fake)
+    gate.set()
+    assert await refresh is False
+    assert client._refresh_paused_until == 0.0
+    assert await client.refresh_token() is True

@@ -269,7 +269,7 @@ async def test_login_rejects_out_of_range_expires_in(
     assert not client.is_authenticated()
 
 
-async def test_out_of_range_expires_in_on_refresh_keeps_tokens(
+async def test_out_of_range_expires_in_on_refresh_is_never_applied(
     fake: FakeComdirect, make_client
 ) -> None:
     client = make_client()
@@ -281,7 +281,7 @@ async def test_out_of_range_expires_in_on_refresh_keeps_tokens(
         body["expires_in"] = 10**14
         return json_response(200, body)
 
-    fake.push("refresh", refresh)
+    fake.push("refresh", refresh, refresh, refresh)  # every retry gets the same answer
     assert await client.refresh_token() is False
     assert (client._access_token, client._refresh_token, client._token_expiry) == old
 

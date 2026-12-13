@@ -250,9 +250,10 @@ def test_failed_write_keeps_previous_file(path: Path, monkeypatch) -> None:
     assert sorted(f.name for f in path.parent.iterdir()) == ["tokens.json"]
 
 
-def fail_directory_fsync(monkeypatch, code: int) -> list[int]:
-    """Make ``os.fsync`` of directory descriptors fail with ``code``; file
-    fsyncs work. Returns the list of injected failures."""
+@pytest.mark.parametrize("code", [errno.EIO, errno.EINVAL, errno.ENOTSUP])
+def test_directory_fsync_is_best_effort(path: Path, monkeypatch, code: int) -> None:
+    """Losing the rename in a crash only brings back older, already rotated
+    tokens (one new login), so a directory fsync failure does not fail the save."""
     real_fsync = os.fsync
     injected: list[int] = []
 
@@ -263,52 +264,24 @@ def fail_directory_fsync(monkeypatch, code: int) -> list[int]:
         real_fsync(fd)
 
     monkeypatch.setattr("comdirect_client.token_storage.os.fsync", fsync)
-    return injected
-
-
-@pytest.mark.parametrize("code", [errno.EIO, errno.ENOSPC, errno.EROFS, errno.EDQUOT])
-def test_directory_fsync_io_error_fails_the_save(path: Path, monkeypatch, code: int) -> None:
-    """The rename may not survive a crash: the save must not report success."""
-    p = store(path)
-    p.save_tokens("old-a", "old-r", utc_now())
-    injected = fail_directory_fsync(monkeypatch, code)
-    with pytest.raises(TokenStorageError, match="Failed to save tokens"):
-        p.save_tokens("new-a", "new-r", utc_now(), refresh_outcome_unknown=True)
+    store(path).save_tokens("a", "r", utc_now())
     assert injected == [code]
-    assert p.last_refresh_outcome_unknown is False  # not recorded as saved
-    assert sorted(f.name for f in path.parent.iterdir()) == ["tokens.json"]  # no temp left
-
-
-@pytest.mark.parametrize(
-    "code", sorted({errno.EINVAL, errno.EBADF, errno.ENOTSUP, errno.EOPNOTSUPP})
-)
-def test_directory_fsync_not_supported_is_skipped(path: Path, monkeypatch, code: int) -> None:
-    injected = fail_directory_fsync(monkeypatch, code)
-    p = store(path)
-    p.save_tokens("a", "r", utc_now(), refresh_outcome_unknown=True)
-    assert injected == [code]
-    assert p.last_refresh_outcome_unknown is True
     loaded = store(path).load_tokens()
     assert loaded is not None and loaded[0] == "a"
 
 
-@pytest.mark.parametrize(
-    ("code", "fails"), [(errno.EIO, True), (errno.EACCES, True), (errno.EINVAL, False)]
-)
-def test_directory_open_error_for_fsync(path: Path, monkeypatch, code: int, fails: bool) -> None:
+def test_directory_open_error_for_fsync_is_ignored(path: Path, monkeypatch) -> None:
     real_open = os.open
 
     def open_(target, flags, *args, **kwargs):  # type: ignore[no-untyped-def]
         if flags & os.O_DIRECTORY:
-            raise OSError(code, os.strerror(code))
+            raise OSError(errno.EACCES, os.strerror(errno.EACCES))
         return real_open(target, flags, *args, **kwargs)
 
     monkeypatch.setattr("comdirect_client.token_storage.os.open", open_)
-    if fails:
-        with pytest.raises(TokenStorageError):
-            store(path).save_tokens("a", "r", utc_now())
-    else:
-        store(path).save_tokens("a", "r", utc_now())
+    store(path).save_tokens("a", "r", utc_now())
+    monkeypatch.undo()
+    assert store(path).load_tokens() is not None
 
 
 # ---------------------------------------------------------------------------
@@ -448,71 +421,21 @@ def test_lock_is_exclusive(path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Refresh state (unknown outcome, retry block)
+# Field ranges and unknown fields
 # ---------------------------------------------------------------------------
 
 
-def test_refresh_state_roundtrip(path: Path) -> None:
-    not_before = utc_now() + timedelta(seconds=100)
-    store(path).save_tokens(
-        "a",
-        "r",
-        utc_now(),
-        refresh_outcome_unknown=True,
-        refresh_not_before=not_before,
-    )
-    data = json.loads(path.read_text())
-    assert data["refresh_outcome_unknown"] is True
-    assert data["refresh_not_before"] == not_before.isoformat()
-    loaded = store(path)
-    assert loaded.load_tokens() is not None
-    assert loaded.last_refresh_outcome_unknown is True
-    assert loaded.last_refresh_not_before == not_before
-
-
-def test_v2_file_without_refresh_state_loads_with_defaults(path: Path) -> None:
-    write_raw(
-        path,
-        {
-            "format": FILE_FORMAT,
-            "version": 2,
-            "binding": BINDING,
-            "access_token": "a",
-            "refresh_token": "r",
-            "token_expiry": utc_now().isoformat(),
-            "token_lifetime": 599,
-        },
-    )
-    loaded = store(path)
-    assert loaded.load_tokens() is not None
-    assert loaded.last_refresh_outcome_unknown is False
-    assert loaded.last_refresh_not_before is None
-
-
-@pytest.mark.parametrize(
-    ("unknown", "not_before", "expect_unknown"),
-    [("yes", "garbage", True), (1, 12, True), (None, None, True), (0, None, True)],
-)
-def test_malformed_refresh_state_loads_conservatively(
-    path: Path, unknown: object, not_before: object, expect_unknown: bool
-) -> None:
-    write_raw(
-        path,
-        {
-            "format": FILE_FORMAT,
-            "version": 2,
-            "binding": BINDING,
-            "access_token": "a",
-            "refresh_token": "r",
-            "token_expiry": utc_now().isoformat(),
-            "refresh_outcome_unknown": unknown,
-            "refresh_not_before": not_before,
-        },
-    )
-    loaded = store(path)
-    assert loaded.load_tokens() is not None
-    assert loaded.last_refresh_outcome_unknown is expect_unknown
-    assert loaded.last_refresh_not_before is None
+def test_saved_file_has_no_refresh_state(path: Path) -> None:
+    store(path).save_tokens("a", "r", utc_now(), token_lifetime=599)
+    assert set(json.loads(path.read_text())) == {
+        "format",
+        "version",
+        "binding",
+        "access_token",
+        "refresh_token",
+        "token_expiry",
+        "token_lifetime",
+    }
 
 
 def _v2(**fields: object) -> dict:
@@ -554,7 +477,18 @@ def test_token_lifetime_outside_http_bounds_is_dropped(path: Path, lifetime: obj
     assert loaded.last_token_lifetime is None
 
 
-def test_extreme_refresh_not_before_loads_without_error(path: Path) -> None:
-    write_raw(path, _v2(refresh_not_before="9999-12-31T23:59:59-01:00"))
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"refresh_outcome_unknown": True, "refresh_not_before": "9999-12-31T23:59:59-01:00"},
+        {"refresh_outcome_unknown": "yes", "refresh_not_before": "garbage"},
+        {"something_new": [1, 2, 3]},
+    ],
+)
+def test_unknown_fields_are_ignored(path: Path, extra: dict) -> None:
+    """Pre-release 0.2.0 builds stored refresh state; such files still load."""
+    write_raw(path, _v2(token_lifetime=599, **extra))
     loaded = store(path)
-    assert loaded.load_tokens() is not None
+    tokens = loaded.load_tokens()
+    assert tokens is not None and tokens[:2] == ("a", "r")
+    assert loaded.last_token_lifetime == 599

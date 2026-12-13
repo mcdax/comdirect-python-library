@@ -11,7 +11,6 @@ complete catch-all for library failures.
     ├── TANTimeoutError
     ├── SessionActivationError
     ├── TokenExpiredError
-    ├── RefreshOutcomeUnknownError
     ├── ClientClosedError
     ├── TransportError
     │   └── NetworkTimeoutError
@@ -109,22 +108,6 @@ class SessionActivationError(ComdirectAPIError):
 class TokenExpiredError(ComdirectAPIError):
     """No usable access token: not authenticated, refresh token rejected, or
     the API kept answering ``401`` after a refresh."""
-
-
-class RefreshOutcomeUnknownError(ComdirectAPIError):
-    """A token refresh may or may not have been processed by the server
-    (read timeout, connection lost after sending, ``5xx``, ``408`` or a
-    malformed ``200`` answer).
-
-    comdirect refresh tokens are single-use, so the server may already have
-    rotated the token; the client therefore does **not** resend it
-    automatically. The tokens are kept, the access token is used while it is
-    still valid and the reauth callback runs with
-    ``"refresh_outcome_unknown"``. Call :meth:`ComdirectClient.refresh_token`
-    to resend it explicitly (a rotated token then fails with
-    :class:`TokenExpiredError`) or :meth:`ComdirectClient.authenticate`.
-    The original error is available as ``__cause__``.
-    """
 
 
 class ClientClosedError(ComdirectAPIError):

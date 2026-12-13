@@ -7,7 +7,6 @@ from test_lifecycle import expire_now, refreshes
 
 from comdirect_client import (
     AuthenticationError,
-    RefreshOutcomeUnknownError,
     ResponseFormatError,
     TokenExpiredError,
     TokenStorageError,
@@ -150,21 +149,15 @@ def broken_gzip(request: httpx.Request) -> httpx.Response:
     )
 
 
-async def test_undecodable_refresh_answer_is_an_unknown_outcome(
-    fake: FakeComdirect, make_client
-) -> None:
+async def test_undecodable_refresh_answer_is_retried(fake: FakeComdirect, make_client) -> None:
     client = make_client()
     await login(client)
     await client._stop_refresh_task()
-    old_refresh = client._refresh_token
     fake.push("refresh", broken_gzip)
     expire_now(client)
-    with pytest.raises(RefreshOutcomeUnknownError):
-        await client.get_account_balances()
-    with pytest.raises(RefreshOutcomeUnknownError):
-        await client.get_account_balances()
-    assert refreshes(fake) == 1
-    assert client._refresh_token == old_refresh
+    assert len(await client.get_account_balances()) == 1
+    assert refreshes(fake) == 2
+    assert client._refresh_token in fake.refresh_tokens
 
 
 async def test_undecodable_api_answer_is_a_response_format_error(

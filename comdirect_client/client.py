@@ -26,39 +26,42 @@ Lifecycle state machine
 -----------------------
 
 * **Tokens**: none → valid (login, restore) → valid (refresh) or none
-  (refresh rejected, logout). Each change is a new *generation*; refresh and
-  login results apply only to the generation they started from.
-* **Per generation** a refresh can leave two states, both saved in the token
-  file: *unknown* (it may have been processed: read timeout, ``5xx``,
-  ``408``, malformed/undecodable ``200``, aborted on the wire, crash) — never
-  resent automatically, only by :meth:`ComdirectClient.refresh_token`;
-  *blocked* until a not-before time (connect error, ``429``, refused, token
-  file not writable) — for everyone. A loaded block is capped at 24 h and the
-  capped end is written back.
-* **Write-ahead**: before a refresh token is sent, *unknown* is saved
-  (``fsync``); if that fails, nothing is sent. Afterwards the file is updated:
-  new tokens (success), deleted (rejected), mark withdrawn (not sent/refused)
-  or left as is (unknown). A kill mid-refresh therefore reads as *unknown*.
-* **Refresh** = one shielded task per generation; callers only wait for it.
-  A caller's cancellation never aborts it; ``close()``/``logout()`` abort it
-  after ``timeout_seconds`` + 1 s, which counts as *unknown*.
+  (refresh token rejected, logout). Each change is a new *generation*;
+  refresh and login results apply only to the generation they started from.
+* **Server behaviour** (verified live, see COMDIRECT_API.md): every refresh
+  rotates the refresh token and invalidates *all* older access tokens. A
+  refresh token is single-use; resending a used one only yields
+  ``400 invalid_grant`` and breaks nothing else. Resending a refresh whose
+  outcome is unclear is therefore safe.
+* **Refresh** = one shielded task per generation (single flight); callers
+  only wait for it, a caller's cancellation never aborts it. Transient
+  failures (transport errors, timeouts, ``5xx``, ``408``, ``429``,
+  malformed ``200``) are retried up to twice with backoff (``Retry-After``
+  honoured). ``invalid_grant``/``invalid_token`` (or ``401`` without code)
+  drop the tokens and run the reauth callback. Any other failure keeps the
+  tokens and pauses refreshes for everyone (in memory, 5-60 s or
+  ``Retry-After``, at most 24 h).
 * **Requests**: open check right before every send; on ``401`` one shared
-  refresh and one repeat (all endpoints are idempotent ``GET``\\ s).
+  refresh and one repeat with the newest token. A request that raced a
+  refresh (its token was invalidated by it) repeats without refreshing
+  again. All wrapped endpoints are idempotent ``GET``\\ s.
 * **logout()** (exclusive lock): detaches and cancels login, loop and reauth
   callbacks, settles the refresh, revokes with a valid access token
-  (refreshing first only if the outcome is known — also while ``close()``
-  waits), always clears local state. Callbacks from before the logout cannot
-  log in again; a login requested during it is a new one, started after it.
+  (refreshing an expired one first — also while ``close()`` waits), always
+  clears local state. Callbacks from before the logout cannot log in again;
+  a login requested during it is a new one, started after it.
 * **close()** = one shielded cleanup task shared by all callers: let a logout
   that began finish, stop loop, login and callbacks, settle the refresh, then
   close HTTP and release the token file. Afterwards network operations raise
-  ClientClosedError.
-* **Reauth callback**: own task, no lock held, once per rejected token or
-  unknown outcome (also one loaded from the token file, as long as those
-  tokens are current — any new generation drops it). It may call
-  ``authenticate()``. Awaiting ``close()`` or ``logout()`` inside it raises
-  :class:`RuntimeError` (both wait for the callback); schedule them with
-  ``asyncio.create_task()`` instead.
+  ClientClosedError. ``close()``/``logout()`` settle a refresh on the wire
+  for at most ``timeout_seconds`` + 1 s, then abort it.
+* **Reauth callback**: own task, no lock held, once per rejected refresh
+  token. It may call ``authenticate()``. Awaiting ``close()`` or
+  ``logout()`` inside it raises :class:`RuntimeError` (both wait for the
+  callback); schedule them with ``asyncio.create_task()`` instead.
+* **Token file**: saving is best effort (a failure is logged, the client
+  keeps working in memory); only ``logout()`` reports a file it cannot
+  delete.
 """
 
 import asyncio
@@ -93,7 +96,6 @@ from comdirect_client.exceptions import (
     ComdirectAPIError,
     NotFoundError,
     RateLimitError,
-    RefreshOutcomeUnknownError,
     ResponseFormatError,
     ServerError,
     TokenExpiredError,
@@ -121,20 +123,19 @@ QueryValue = str | int | date | None
 # Reasons passed to the reauth callback.
 REASON_REFRESH_FAILED = "token_refresh_failed"
 REASON_AUTOMATIC_REFRESH_FAILED = "automatic_refresh_failed"
-REASON_REFRESH_OUTCOME_UNKNOWN = "refresh_outcome_unknown"
 
 MAX_PAGE_SIZE = 500
 # Hard limit for fetch_all_booked_transactions (500 000 rows at full pages).
 MAX_PAGES = 1000
-# Refresh retry policy (see module docstring).
+# Refresh retry policy (see module docstring): retries within one refresh...
 _REFRESH_MAX_RETRIES = 2
 _REFRESH_RETRY_BASE_DELAY = 1.0
 _REFRESH_MAX_RETRY_DELAY = 30.0
-# Shared retry block after a refresh failure that did not reach the server.
+# ...then a pause for everyone (request path, refresh_token(), loop).
 _LOOP_BACKOFF_INITIAL = 5.0
 _LOOP_BACKOFF_MAX = 60.0
-# Upper bound for a retry block (absurd Retry-After values, restored files).
-_MAX_REFRESH_BLOCK = 86400.0
+# Upper bound for a pause (absurd Retry-After values).
+_MAX_REFRESH_PAUSE = 86400.0
 # Below this remaining lifetime the current access token is not used anymore.
 _ACCESS_TOKEN_SAFETY_MARGIN = timedelta(seconds=5)
 # Set inside reauth callback tasks: (client, logout epoch at scheduling time).
@@ -220,10 +221,9 @@ class ComdirectClient:
     :param base_url: API base URL; must be ``https`` unless
         ``allow_insecure_http=True`` (local test servers only).
     :param reauth_callback: called (sync, or returning an awaitable) with a
-        reason when a new login is needed: ``"token_refresh_failed"`` /
-        ``"automatic_refresh_failed"`` (refresh token rejected, tokens
-        dropped) or ``"refresh_outcome_unknown"`` (tokens kept, see
-        :class:`RefreshOutcomeUnknownError`). Runs in its own task.
+        reason when the refresh token was rejected and the tokens were
+        dropped: ``"token_refresh_failed"`` / ``"automatic_refresh_failed"``
+        (background loop). Runs in its own task.
     :param token_refresh_threshold_seconds: refresh this many seconds before
         expiry (1-3600; capped at half the token lifetime at runtime).
     :param token_storage_path: persist tokens in this file (see
@@ -302,16 +302,13 @@ class ComdirectClient:
         # they were started for.
         self._token_generation = 0
         self._refresh_inflight: tuple[int, asyncio.Future[None]] | None = None
-        # Generation whose last refresh had an unknown outcome (never resent
-        # automatically) and the shared retry block (time.monotonic()).
-        self._unknown_generation: int | None = None
+        # Refresh pause after a failed refresh (time.monotonic(), in memory only).
         self._refresh_failures = 0
-        self._refresh_not_before = 0.0
-        self._refresh_block_error: ComdirectAPIError | None = None
+        self._refresh_paused_until = 0.0
+        self._refresh_pause_error: ComdirectAPIError | None = None
         self._auth_task: asyncio.Task[None] | None = None
         self._refresh_task: asyncio.Task[None] | None = None
         self._reauth_tasks: set[asyncio.Future[None]] = set()
-        self._pending_reauth: str | None = None  # runs once a loop is available
         self._wakeup: asyncio.Event | None = None
         # Lifecycle (see module docstring): the lock serializes logout with
         # starting/applying a login; every logout starts a new epoch.
@@ -365,11 +362,10 @@ class ComdirectClient:
         invalidate them). Idempotent; concurrent calls share one cleanup and
         cancelling a caller does not abort it. A logout that already began
         finishes first (including its refresh and revoke); a refresh on the
-        wire is awaited (at most ``timeout_seconds`` + 1 s, else it stays an
-        unknown outcome) before the file is released. Afterwards network
-        operations raise :class:`ClientClosedError`. Raises
-        :class:`RuntimeError` if awaited inside the reauth callback (see the
-        module docstring).
+        wire is awaited (at most ``timeout_seconds`` + 1 s) before the file is
+        released. Afterwards network operations raise
+        :class:`ClientClosedError`. Raises :class:`RuntimeError` if awaited
+        inside the reauth callback (see the module docstring).
         """
         self._reject_inside_reauth_callback("close")
         if self._close_task is None:
@@ -404,8 +400,7 @@ class ComdirectClient:
         :meth:`authenticate`. Logout is one exclusive step (see the module
         docstring): login, loop and reauth callbacks are cancelled, a refresh
         on the wire is awaited, so its rotated token is revoked, and an
-        expired access token is refreshed first unless the last refresh had
-        an unknown outcome.
+        expired access token is refreshed first.
 
         Returns ``True`` only if the server confirmed the revocation with
         ``200``/``204``; ``False`` if there were no (valid) tokens, the revoke
@@ -442,7 +437,7 @@ class ComdirectClient:
     async def _revoke_current_tokens(self) -> bool:
         if self._access_token is None:
             return False
-        if not self._access_token_usable() and self._unknown_generation != self._token_generation:
+        if not self._access_token_usable():
             # Revoking with an expired access token would only return 401.
             try:
                 await self._refresh(self._token_generation, force=True, _logout=True)
@@ -568,21 +563,18 @@ class ComdirectClient:
         """Refresh the access + refresh tokens now. Returns True on success.
 
         Returns False if there is no refresh token, if it was rejected (tokens
-        are dropped, the reauth callback runs), during a retry block or on any
-        other failure (tokens kept). Raises :class:`ClientClosedError` after
-        :meth:`close` and :class:`TokenStorageError` if the token file cannot
-        be written before sending (nothing is sent; this also starts a retry
-        block). Unlike the automatic refresh, this *does* resend the
-        refresh token after an unknown outcome (also one loaded from the token
-        file); if the server had rotated it, that is a rejection.
+        are dropped, the reauth callback runs), during a refresh pause or on
+        any other failure (tokens kept). Transient failures are retried first
+        (see the module docstring). Raises :class:`ClientClosedError` after
+        :meth:`close`.
         """
         self._check_open()
         if not self._refresh_token:
             logger.error("No refresh token available")
             return False
         try:
-            await self._refresh(self._token_generation, force=True, resend_unknown=True)
-        except (ClientClosedError, TokenStorageError):
+            await self._refresh(self._token_generation, force=True)
+        except ClientClosedError:
             raise
         except ComdirectAPIError as e:
             logger.warning("Token refresh failed: %s", type(e).__name__)
@@ -595,14 +587,13 @@ class ComdirectClient:
         *,
         force: bool = False,
         reason: str = REASON_REFRESH_FAILED,
-        resend_unknown: bool = False,
         _logout: bool = False,
     ) -> None:
         """Single-flight refresh for the token generation the caller saw.
 
         Sends nothing if the tokens changed since (someone else refreshed or
-        logged in), during a logout (except its own refresh), after an
-        unknown outcome (unless ``resend_unknown``) or during a retry block.
+        logged in: the caller simply uses the new token), during a logout
+        (except its own refresh) or during a refresh pause.
         """
         self._check_open(for_logout=_logout)
         if self._logout_active and not _logout:
@@ -618,15 +609,7 @@ class ComdirectClient:
             refresh_token = self._refresh_token
             if refresh_token is None:
                 raise TokenExpiredError("No refresh token available")
-            if self._unknown_generation == observed_generation and not resend_unknown:
-                raise RefreshOutcomeUnknownError(
-                    "The last token refresh had an unknown outcome; the refresh token is "
-                    "not resent automatically (call refresh_token() or authenticate())"
-                )
-            self._raise_if_refresh_blocked()
-            # Generation and token are captured now and re-checked right
-            # before sending, so a refresh scheduled for replaced tokens can
-            # never send the new refresh token a second time.
+            self._raise_if_refresh_paused()
             task = asyncio.ensure_future(
                 self._do_refresh(observed_generation, refresh_token, reason, _logout)
             )
@@ -637,44 +620,26 @@ class ComdirectClient:
     async def _do_refresh(
         self, generation: int, refresh_token: str, reason: str, for_logout: bool
     ) -> None:
-        if self._token_generation != generation:
-            logger.debug("Refresh skipped: tokens were replaced before it started")
-            return
-        self._check_open(for_logout=for_logout)
-        was_unknown = self._unknown_generation == generation
-        self._write_ahead(generation, was_unknown)
         logger.info("Refreshing token")
         try:
-            tokens = await self._call_refresh_with_retry(generation, refresh_token, for_logout)
+            tokens = await self._send_refresh(generation, refresh_token, for_logout)
         except TokenExpiredError:
             if self._token_generation != generation:
-                # A login/refresh replaced the tokens meanwhile — keep them.
+                # A login replaced the tokens meanwhile — keep them.
                 logger.info("Refresh token rejected, but tokens were replaced meanwhile")
                 return
             logger.warning("Refresh token rejected; a new login is required")
             self._drop_tokens()
             self._schedule_reauth(reason)
             raise
-        except RefreshOutcomeUnknownError as e:
-            if self._token_generation == generation:  # already saved by the write-ahead
-                logger.warning("%s", e)
-                self._notify_state_change()
-                self._schedule_reauth(REASON_REFRESH_OUTCOME_UNKNOWN)
-            raise
         except ComdirectAPIError as e:
-            # Not sent (or refused): withdraw the write-ahead mark. Unexpected
-            # errors keep it — then the outcome is unknown.
             if self._token_generation == generation:
-                self._unknown_generation = generation if was_unknown else None
-                if isinstance(e, ClientClosedError):
-                    self._refresh_state_changed()
-                else:
-                    self._block_refresh(e)
+                self._pause_refresh(e)
             raise
-        if self._token_generation != generation:
+        if tokens is None or self._token_generation != generation:
             logger.info("Refresh result discarded: tokens were replaced meanwhile")
             return
-        assert tokens is not None and tokens.refresh_token is not None
+        assert tokens.refresh_token is not None
         self._set_tokens(
             AuthResult(
                 access_token=tokens.access_token,
@@ -685,32 +650,19 @@ class ComdirectClient:
         self._start_refresh_task()
         logger.info("Token refreshed, expires in %ds", tokens.expires_in)
 
-    def _write_ahead(self, generation: int, was_unknown: bool) -> None:
-        """Persist "outcome unknown" before the refresh token is sent, so a
-        crash or kill mid-refresh is recognized after a restart. If the file
-        cannot be written, nothing is sent (:class:`TokenStorageError`, and
-        a retry block against a hot loop)."""
-        self._unknown_generation = generation
-        try:
-            self._save_tokens_to_storage(raise_errors=True)
-        except TokenStorageError as e:
-            self._unknown_generation = generation if was_unknown else None
-            logger.error("Token refresh not sent: the token file cannot be written")
-            self._block_refresh(e)
-            raise
-
-    async def _call_refresh_with_retry(
+    async def _send_refresh(
         self, generation: int, refresh_token: str, for_logout: bool
     ) -> http_api.TokenResponse | None:
-        """Send the refresh; repeat only failures that cannot have reached the
-        server (connect errors, ``429``); ``None`` if newer tokens arrived
-        meanwhile. Whatever may have been processed — also an abort by
-        ``close()``/``logout()`` on the wire, whose cancellation becomes this
-        error so waiting callers get a result — raises
-        :class:`RefreshOutcomeUnknownError`."""
+        """Send the refresh and retry transient failures (module docstring);
+        ``None`` if newer tokens arrived meanwhile. Resending is safe: if an
+        earlier attempt was processed, the server answers ``invalid_grant``.
+        An abort by ``close()``/``logout()`` becomes a :class:`TransportError`
+        so that waiting callers get a result."""
         delay = _REFRESH_RETRY_BASE_DELAY
-        attempt = 0
-        while True:
+        for attempt in range(_REFRESH_MAX_RETRIES + 1):
+            if self._token_generation != generation:
+                return None
+            self._check_open(for_logout=for_logout)
             try:
                 return await http_api.oauth_refresh(
                     self._ctx,
@@ -718,67 +670,57 @@ class ComdirectClient:
                     client_secret=self.client_secret,
                     refresh_token=refresh_token,
                 )
-            except asyncio.CancelledError:
-                raise _outcome_unknown("aborted while on the wire") from None
-            except RateLimitError as e:
-                wait = e.retry_after if e.retry_after is not None else delay
+            except (TransportError, ServerError, ResponseFormatError, RateLimitError) as e:
                 error: ComdirectAPIError = e
-            except TransportError as e:
-                if e.request_sent:
-                    raise _outcome_unknown(type(e).__name__, e) from e
-                wait, error = delay, e
-            except (ServerError, ResponseFormatError) as e:
-                raise _outcome_unknown(type(e).__name__, e) from e
             except TokenExpiredError:
                 raise
             except ComdirectAPIError as e:
-                if e.status_code == 408:
-                    raise _outcome_unknown(type(e).__name__, e) from e
-                raise
-            if attempt >= _REFRESH_MAX_RETRIES or wait > _REFRESH_MAX_RETRY_DELAY:
+                if e.status_code != 408:
+                    raise  # refused (e.g. invalid_client): retrying would not help
+                error = e
+            except asyncio.CancelledError:
+                raise TransportError("Token refresh aborted by close()/logout()") from None
+            wait = delay
+            if isinstance(error, RateLimitError) and error.retry_after is not None:
+                wait = error.retry_after
+            if attempt == _REFRESH_MAX_RETRIES or wait > _REFRESH_MAX_RETRY_DELAY:
                 raise error
-            attempt += 1
             logger.warning(
-                "Token refresh not sent (%s); retry %d in %.1fs",
+                "Token refresh failed (%s); retry %d in %.1fs",
                 type(error).__name__,
-                attempt,
+                attempt + 1,
                 wait,
             )
             try:
                 await asyncio.sleep(wait)
             except asyncio.CancelledError:
-                raise error from None  # aborted between attempts: nothing more was sent
+                raise error from None
             delay *= 2
-            if self._token_generation != generation:
-                return None
-            self._check_open(for_logout=for_logout)
+        raise AssertionError("unreachable")  # pragma: no cover
 
-    def _block_refresh(self, error: ComdirectAPIError) -> None:
-        """Shared retry block after a failure that did not reach (or was
-        refused by) the server: nobody — request path, ``refresh_token()``
-        or the background loop — sends before the not-before time."""
+    def _pause_refresh(self, error: ComdirectAPIError) -> None:
+        """Pause refreshes for everyone — request path, ``refresh_token()``
+        and the background loop — after a failed refresh (tokens kept)."""
         self._refresh_failures += 1
         exponent = min(self._refresh_failures - 1, 16)  # 2**n must not overflow a float
-        backoff = min(_LOOP_BACKOFF_INITIAL * 2**exponent, _LOOP_BACKOFF_MAX)
+        pause = min(_LOOP_BACKOFF_INITIAL * 2**exponent, _LOOP_BACKOFF_MAX)
         if isinstance(error, RateLimitError) and error.retry_after is not None:
-            backoff = max(backoff, min(error.retry_after, _MAX_REFRESH_BLOCK))
-        self._refresh_not_before = time.monotonic() + backoff
-        self._refresh_block_error = error
-        self._refresh_state_changed()
+            pause = max(pause, min(error.retry_after, _MAX_REFRESH_PAUSE))
+        self._refresh_paused_until = time.monotonic() + pause
+        self._refresh_pause_error = error
+        self._notify_state_change()
         logger.warning(
-            "Token refresh failed (%s); next attempt in %.0fs", type(error).__name__, backoff
+            "Token refresh failed (%s); next attempt in %.0fs", type(error).__name__, pause
         )
 
-    def _raise_if_refresh_blocked(self) -> None:
-        remaining = self._refresh_not_before - time.monotonic()
-        if remaining <= 0:
+    def _raise_if_refresh_paused(self) -> None:
+        remaining = self._refresh_paused_until - time.monotonic()
+        error = self._refresh_pause_error
+        if remaining <= 0 or error is None:
             return
-        error = self._refresh_block_error
         message = f"Token refresh paused after a failure; next attempt in {remaining:.0f}s"
-        if error is None or isinstance(error, RateLimitError):  # None: block from the file
-            raise RateLimitError(
-                message, retry_after=remaining, messages=error.messages if error else None
-            )
+        if isinstance(error, RateLimitError):
+            raise RateLimitError(message, retry_after=remaining, messages=error.messages)
         if isinstance(error, TransportError):
             raise TransportError(message, request_sent=False)
         raise type(error)(message, status_code=error.status_code, messages=error.messages)
@@ -836,8 +778,11 @@ class ComdirectClient:
         """Run ``call(access_token)``; on ``401`` refresh once and retry once.
 
         Only used for idempotent requests (all wrapped endpoints are GETs).
-        The client must still be open right before each send — also after
-        a refresh that ``close()`` waited for.
+        A refresh invalidates all older access tokens, so a request that
+        raced one gets ``401``: it joins that refresh, or — if it already
+        finished (newer generation) — repeats with the new token without
+        refreshing again. The client must still be open right before each
+        send — also after a refresh that ``close()`` waited for.
         """
 
         async def send() -> T:
@@ -1344,19 +1289,11 @@ class ComdirectClient:
         logger.debug("Tokens cleared (memory + storage)")
 
     def _new_generation(self) -> None:
-        """New token set: forget per-token refresh state (also a reauth job
-        loaded from the token file), wake the loop."""
+        """New token set: end a refresh pause, wake the loop."""
         self._token_generation += 1
-        self._unknown_generation = None
-        self._pending_reauth = None
         self._refresh_failures = 0
-        self._refresh_not_before = 0.0
-        self._refresh_block_error = None
-        self._notify_state_change()
-
-    def _refresh_state_changed(self) -> None:
-        """Unknown outcome or retry block changed: persist it, wake the loop."""
-        self._save_tokens_to_storage()
+        self._refresh_paused_until = 0.0
+        self._refresh_pause_error = None
         self._notify_state_change()
 
     def _check_open(self, *, for_logout: bool = False) -> None:
@@ -1370,29 +1307,24 @@ class ComdirectClient:
             raise TokenExpiredError("Not authenticated")
         return self._access_token
 
-    def _save_tokens_to_storage(self, *, raise_errors: bool = False) -> None:
+    def _save_tokens_to_storage(self) -> None:
+        """Best effort: a failure is logged and the client keeps working in
+        memory (the worst case after a restart is one new login)."""
         if not (self._access_token and self._refresh_token and self._token_expiry):
             return
-        blocked_for = self._refresh_not_before - time.monotonic()
         try:
             self._token_storage.save_tokens(
                 self._access_token,
                 self._refresh_token,
                 self._token_expiry,
                 token_lifetime=self._token_lifetime,
-                refresh_outcome_unknown=self._unknown_generation == self._token_generation,
-                refresh_not_before=(
-                    _utc_now() + timedelta(seconds=blocked_for) if blocked_for > 0 else None
-                ),
             )
         except TokenStorageError as e:
-            if raise_errors:
-                raise
             logger.warning("Failed to save tokens to storage: %s", e)
 
     def _try_restore_tokens(self) -> None:
-        """Best-effort restore on construction. Loop and a stored unknown
-        outcome's reauth callback start with the first ``async with``/call."""
+        """Best-effort restore on construction. The loop starts with the first
+        ``async with``/call."""
         storage = self._token_storage
         try:
             tokens = storage.load_tokens()
@@ -1404,16 +1336,6 @@ class ComdirectClient:
         self._access_token, self._refresh_token, self._token_expiry = tokens
         self._token_lifetime = storage.last_token_lifetime
         self._new_generation()
-        blocked_for = capped = 0.0
-        if storage.last_refresh_not_before is not None:
-            blocked_for = (storage.last_refresh_not_before - _utc_now()).total_seconds()
-            capped = min(max(blocked_for, 0.0), _MAX_REFRESH_BLOCK)
-            self._refresh_not_before = time.monotonic() + capped
-        if storage.last_refresh_outcome_unknown:
-            self._unknown_generation = self._token_generation
-            self._pending_reauth = REASON_REFRESH_OUTCOME_UNKNOWN
-        if capped < blocked_for:
-            self._save_tokens_to_storage()  # keep the capped end absolute across restarts
         logger.info("Tokens restored from storage")
 
     # ------------------------------------------------------------------
@@ -1433,9 +1355,6 @@ class ComdirectClient:
         except RuntimeError:
             logger.debug("No running event loop; background refresh starts later")
             return
-        if self._pending_reauth is not None:
-            reason, self._pending_reauth = self._pending_reauth, None
-            self._schedule_reauth(reason)
         if self._refresh_task and not self._refresh_task.done():
             return
         self._refresh_task = loop.create_task(self._refresh_loop())
@@ -1449,14 +1368,13 @@ class ComdirectClient:
         """Seconds until the loop should refresh; ``None`` = wait for a change."""
         if self._refresh_token is None or self._token_expiry is None:
             return None  # nothing to refresh until a login
-        if self._unknown_generation == self._token_generation:
-            return None  # never resend automatically after an unknown outcome
-        return max(self._seconds_until_refresh(), self._refresh_not_before - time.monotonic(), 0.0)
+        paused_for = self._refresh_paused_until - time.monotonic()
+        return max(self._seconds_until_refresh(), paused_for, 0.0)
 
     async def _refresh_loop(self) -> None:
         """Sleep until the token is close to expiry, refresh, repeat — until
-        close()/logout(). Token changes, retry blocks and unknown outcomes
-        wake it; without tokens or after an unknown outcome it only waits."""
+        close()/logout(). Token changes and refresh pauses wake it; without
+        tokens it only waits."""
         if self._wakeup is None:
             self._wakeup = asyncio.Event()
         wakeup = self._wakeup
@@ -1483,7 +1401,7 @@ class ComdirectClient:
             except Exception as e:  # noqa: BLE001 — the loop must not die
                 logger.warning("Automatic token refresh failed (%s)", type(e).__name__)
                 if not isinstance(e, ComdirectAPIError):
-                    # Unexpected error without refresh state: avoid a hot loop.
+                    # Unexpected error without a refresh pause: avoid a hot loop.
                     await asyncio.sleep(_LOOP_BACKOFF_MAX)
 
     # ------------------------------------------------------------------
@@ -1533,17 +1451,6 @@ async def _invoke_reauth_callback(
             await result
     except Exception as e:  # noqa: BLE001 — user code shouldn't break the client
         logger.error("Error in reauth callback: %s", type(e).__name__)
-
-
-def _outcome_unknown(
-    cause: str, error: ComdirectAPIError | None = None
-) -> RefreshOutcomeUnknownError:
-    return RefreshOutcomeUnknownError(
-        f"Token refresh outcome unknown ({cause}); the refresh token may have been rotated "
-        "and is not resent automatically",
-        status_code=error.status_code if error else None,
-        messages=error.messages if error else None,
-    )
 
 
 async def _cancel_and_wait(*tasks: "asyncio.Future[Any] | None") -> None:

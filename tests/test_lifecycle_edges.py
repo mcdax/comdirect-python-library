@@ -1,11 +1,10 @@
-"""Lifecycle edge cases: aborted refreshes, close/logout races, persisted
-refresh state, stale reauth callbacks and the retry block."""
+"""Lifecycle edge cases: aborted refreshes, close/logout races, token files
+from pre-release builds, stale reauth callbacks and the refresh pause."""
 
 import asyncio
 import json
 from pathlib import Path
 
-import httpx
 import pytest
 from conftest import FakeComdirect, json_response, login, settle_callbacks
 from test_lifecycle import expire_now, refresh_requests, refreshes, wait_for
@@ -14,7 +13,6 @@ from comdirect_client import (
     AuthenticationError,
     ClientClosedError,
     RateLimitError,
-    RefreshOutcomeUnknownError,
     TokenStorageLockedError,
     TransportError,
 )
@@ -27,11 +25,11 @@ def password_grants(fake: FakeComdirect) -> int:
 
 
 # ---------------------------------------------------------------------------
-# An aborted refresh is an unknown outcome — never resent (logout, close)
+# A refresh hanging on the wire is aborted by logout()/close()
 # ---------------------------------------------------------------------------
 
 
-async def test_logout_does_not_resend_a_refresh_it_had_to_abort(
+async def test_logout_aborts_a_hanging_refresh_and_revokes(
     fake: FakeComdirect, make_client
 ) -> None:
     client = make_client(timeout_seconds=0.05)
@@ -51,6 +49,8 @@ async def test_logout_does_not_resend_a_refresh_it_had_to_abort(
 async def test_logout_after_aborted_refresh_with_expired_access_token_skips_revoke(
     fake: FakeComdirect, make_client
 ) -> None:
+    """The abort pauses refreshes; revoking with the expired token would only
+    be a 401, so logout only clears locally."""
     client = make_client(timeout_seconds=0.05)
     await login(client)
     await client._stop_refresh_task()
@@ -110,55 +110,63 @@ async def test_parallel_close_calls_wait_for_the_same_cleanup(
     assert await refresh is True
 
 
-async def test_close_that_aborts_a_refresh_persists_the_unknown_outcome(
+async def test_close_that_aborts_a_refresh_leaves_usable_tokens_for_a_successor(
     fake: FakeComdirect, make_client, tmp_path: Path
 ) -> None:
     path = str(tmp_path / "tokens.json")
     client = make_client(token_storage_path=path, timeout_seconds=0.05)
     await login(client)
     await client._stop_refresh_task()
-    fake.refresh_gate = asyncio.Event()
+    gate = asyncio.Event()
+    fake.refresh_gate = gate
     refresh = asyncio.ensure_future(client.refresh_token())
     await asyncio.sleep(0.01)
     await asyncio.wait_for(client.close(), 2)
     assert await refresh is False
-    assert json.loads(Path(path).read_text())["refresh_outcome_unknown"] is True
+    assert set(json.loads(Path(path).read_text())) == {
+        "format",
+        "version",
+        "binding",
+        "access_token",
+        "refresh_token",
+        "token_expiry",
+        "token_lifetime",
+    }
+    gate.set()  # the aborted request never reached the server
+    successor = make_client(token_storage_path=path)
+    assert await successor.refresh_token() is True
 
 
 # ---------------------------------------------------------------------------
-# Refresh state survives a restart
+# Token files and the refresh pause across restarts
 # ---------------------------------------------------------------------------
 
 
-async def test_unknown_refresh_outcome_survives_a_restart(
+async def test_prerelease_file_with_refresh_state_fields_loads_normally(
     fake: FakeComdirect, make_client, tmp_path: Path
 ) -> None:
-    path = str(tmp_path / "tokens.json")
-    client = make_client(token_storage_path=path)
+    """Pre-release 0.2.0 builds wrote refresh_outcome_unknown/refresh_not_before;
+    they are ignored: no pause, no reauth, the loop refreshes as usual."""
+    path = tmp_path / "tokens.json"
+    client = make_client(token_storage_path=str(path))
     await login(client)
-    await client._stop_refresh_task()
-    fake.push("refresh", httpx.ReadTimeout("t"))
-    expire_now(client)
-    with pytest.raises(RefreshOutcomeUnknownError):
-        await client.get_account_balances()
     await client.close()
+    data = json.loads(path.read_text())
+    data["refresh_outcome_unknown"] = True
+    data["refresh_not_before"] = "2999-01-01T00:00:00+00:00"
+    path.write_text(json.dumps(data))
 
     reasons: list[str] = []
-    successor = make_client(token_storage_path=path, reauth_callback=reasons.append)
+    successor = make_client(token_storage_path=str(path), reauth_callback=reasons.append)
+    expire_now(successor)
     async with successor:
-        await asyncio.sleep(0.1)  # the background loop must not resend
-        assert refreshes(fake) == 1
-        with pytest.raises(RefreshOutcomeUnknownError):
-            await successor.get_account_balances()
-        assert refreshes(fake) == 1
-        await settle_callbacks(successor)
-        assert reasons == ["refresh_outcome_unknown"]
-        # Explicit resend is allowed; here the server had not processed it.
-        assert await successor.refresh_token() is True
-        assert refreshes(fake) == 2
+        await wait_for(lambda: refreshes(fake) == 1)
+        assert len(await successor.get_account_balances()) == 1
+    assert reasons == []
+    assert "refresh_outcome_unknown" not in json.loads(path.read_text())
 
 
-async def test_retry_after_survives_a_restart(
+async def test_refresh_pause_is_not_persisted(
     fake: FakeComdirect, make_client, tmp_path: Path
 ) -> None:
     path = str(tmp_path / "tokens.json")
@@ -167,17 +175,13 @@ async def test_retry_after_survives_a_restart(
     await client._stop_refresh_task()
     fake.push("refresh", json_response(429, {}, {"Retry-After": "100"}))
     assert await client.refresh_token() is False
+    assert await client.refresh_token() is False  # paused
+    assert refreshes(fake) == 1
     await client.close()
 
     successor = make_client(token_storage_path=path)
-    async with successor:
-        await asyncio.sleep(0.05)
-        assert await successor.refresh_token() is False
-        expire_now(successor)
-        with pytest.raises(RateLimitError) as exc:
-            await successor.get_account_balances()
-    assert exc.value.retry_after is not None and 90 < exc.value.retry_after <= 100
-    assert refreshes(fake) == 1
+    assert await successor.refresh_token() is True
+    assert refreshes(fake) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -275,7 +279,7 @@ async def test_no_request_is_repeated_after_close_began(fake: FakeComdirect, mak
 
 
 # ---------------------------------------------------------------------------
-# Retry block
+# Refresh pause
 # ---------------------------------------------------------------------------
 
 
@@ -284,21 +288,19 @@ async def test_backoff_survives_many_failures(fake: FakeComdirect, make_client) 
     await login(client)
     await client._stop_refresh_task()
     client._refresh_failures = 5000
-    client._block_refresh(TransportError("x", request_sent=False))
-    await wait_for(lambda: client._refresh_not_before > 0)
+    client._pause_refresh(TransportError("x", request_sent=False))
+    await wait_for(lambda: client._refresh_paused_until > 0)
 
 
 @pytest.mark.parametrize("retry_after", ["inf", "1e300"])
-async def test_absurd_retry_after_is_capped_and_persisted(
-    fake: FakeComdirect, make_client, tmp_path: Path, retry_after: str
+async def test_absurd_retry_after_is_capped(
+    fake: FakeComdirect, make_client, retry_after: str
 ) -> None:
-    path = tmp_path / "tokens.json"
-    client = make_client(token_storage_path=str(path))
+    client = make_client()
     await login(client)
     await client._stop_refresh_task()
     fake.push("refresh", json_response(429, {}, {"Retry-After": retry_after}))
     assert await client.refresh_token() is False
-    assert json.loads(path.read_text())["refresh_not_before"] is not None
     with pytest.raises(RateLimitError) as exc:
         await client._refresh(client._token_generation, force=True)
     assert exc.value.retry_after is not None and exc.value.retry_after <= 86400
