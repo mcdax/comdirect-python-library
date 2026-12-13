@@ -90,18 +90,34 @@ First release after 0.1.0. Compared with the published 0.1.0 wheel:
   `refresh_outcome_unknown` and `refresh_not_before` (UTC). After a restart an
   unknown outcome is still not resent automatically (the reauth callback gets
   `"refresh_outcome_unknown"` on the first `async with`/call) and a retry
-  block (at most 24 h) still applies. Files without these fields load as
-  before.
+  block (at most 24 h; the capped end is written back) still applies. Files
+  without these fields load as before; any value other than `false` (also
+  `null`) counts as unknown. `token_expiry` outside 1970–9000 makes the file
+  corrupt (fresh login), a `token_lifetime` outside 1–86400 s is dropped.
+- **Write-ahead for refreshes**: before the refresh token is sent, the token
+  file is marked "outcome unknown" (`fsync`); afterwards it gets the new
+  tokens, is deleted (rejected) or the mark is withdrawn (not sent). A crash
+  or kill mid-refresh is therefore an unknown outcome after the restart. If
+  the mark cannot be written, nothing is sent: `refresh_token()` raises
+  `TokenStorageError` (instead of returning `False`) and a retry block
+  starts.
 - A refresh that `close()`/`logout()` had to abort on the wire counts as
   unknown outcome. `logout()` then does not refresh again; it revokes with
   the access token if it is still valid, otherwise it only clears locally
   and returns `False` (no revoke request with an expired token).
 - `logout()` cancels running reauth callbacks; a callback scheduled before a
   `logout()` that calls `authenticate()` gets `AuthenticationError` (unless
-  it ran that logout itself). A login requested during `logout()` starts
-  after it instead of running in parallel.
+  it ran that logout itself). A login requested during `logout()` is a new
+  login that starts after it (it never joins the cancelled one).
 - `close()` runs as one shielded cleanup: concurrent calls wait for the same
-  one, cancelling a caller no longer releases the token file early.
+  one, cancelling a caller no longer releases the token file early. A
+  `logout()` that already began finishes first, including its refresh and
+  revoke.
+- `close()`/`logout()` awaited inside a reauth callback: `close()` does not
+  cancel that callback; if a running `close()`/`logout()` is waiting for the
+  callback, the call returns at once (`logout()` → `False`) instead of
+  deadlocking. A reauth job loaded from the token file is dropped as soon as
+  the tokens change (refresh, login, logout).
 - A refresh answered with `400 invalid_token` drops the tokens like
   `invalid_grant` (`403` still does not).
 - `ParsedRemittance` `repr()` hides the Buchungstext and the references.
