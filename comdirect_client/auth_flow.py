@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
 from comdirect_client import http_api
+from comdirect_client._compat import wait_with_timeout
 from comdirect_client._redact import mask
 from comdirect_client.exceptions import (
     AuthenticationError,
@@ -190,10 +191,13 @@ async def _wait_for_push_tan(
     Transient problems (transport errors, ``5xx``, ``429``) are retried
     until the deadline; ``429`` honours ``Retry-After``. Every other non-200
     answer aborts the flow. The deadline is hard: each poll is cancelled when
-    the remaining TAN time is used up (``asyncio.wait_for``), and every
-    answer is checked against the deadline again (a blocked event loop can
-    keep ``wait_for`` from firing), so neither a hanging request nor an
-    approval arriving after the deadline is accepted.
+    the remaining TAN time is used up, and every answer is checked against
+    the deadline again (a blocked event loop can keep the timeout from
+    firing), so neither a hanging request nor an approval arriving after
+    the deadline is accepted. A cancellation (``close()``/``logout()``)
+    always stops the flow, even if a poll answered in the same moment
+    (:func:`~comdirect_client._compat.wait_with_timeout`, not
+    ``asyncio.wait_for``).
     """
     logger.info("Waiting for push-TAN approval (timeout: %ss)", timeout_seconds)
     _notify_tan_status(
@@ -216,7 +220,7 @@ async def _wait_for_push_tan(
         if remaining <= 0:
             break
         try:
-            status: Optional[str] = await asyncio.wait_for(
+            status: Optional[str] = await wait_with_timeout(
                 http_api.poll_tan_status(
                     ctx,
                     access_token=access_token,
@@ -236,7 +240,7 @@ async def _wait_for_push_tan(
             logger.warning("Transient error while polling TAN status: %s", type(e).__name__)
             status = None
         if _monotonic() > deadline:
-            break  # the poll blocked the event loop past the deadline (wait_for could not fire)
+            break  # the poll blocked the event loop past the deadline (timeout could not fire)
 
         elapsed = int(_monotonic() - start)
         if status == "AUTHENTICATED":
