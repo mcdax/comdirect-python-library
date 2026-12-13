@@ -89,6 +89,9 @@ class FakeComdirect:
         self.poll_href = f"/api/session/v1/authentications/{AUTH_ID}"
         self.transactions: list[dict[str, Any]] = [transaction(f"REF{i:05d}") for i in range(3)]
         self.ignore_paging_first = False
+        self.omit_paging = False
+        # Fail loudly instead of looping forever when a test exceeds this.
+        self.request_budget: Optional[int] = None
         # Queues of responses/callables that take precedence for a route key.
         self.overrides: dict[str, list[Any]] = {}
         # Optional async hook awaited before answering a refresh.
@@ -146,6 +149,8 @@ class FakeComdirect:
 
     async def handler(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
+        if self.request_budget is not None and len(self.requests) > self.request_budget:
+            raise AssertionError("request budget exceeded (endless loop?)")
         path = request.url.path
         key = f"{request.method} {path}"
         if request.url.host != "api.comdirect.de":
@@ -265,6 +270,8 @@ class FakeComdirect:
             count = int(params.get("paging-count", "20"))
             first = 0 if self.ignore_paging_first else int(params.get("paging-first", "0"))
             values = self.transactions[first : first + count]
+            if self.omit_paging:
+                return json_response(200, {"values": values})
             return json_response(
                 200,
                 {"paging": {"index": first, "matches": len(self.transactions)}, "values": values},

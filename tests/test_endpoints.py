@@ -7,7 +7,7 @@ from decimal import Decimal
 
 import httpx
 import pytest
-from conftest import ACCOUNT_ID, FakeComdirect, json_response, login, transaction
+from conftest import ACCOUNT_ID, FakeComdirect, balance, json_response, login, transaction
 
 from comdirect_client import (
     AccountNotFoundError,
@@ -152,12 +152,59 @@ async def test_fetch_all_deduplicates_by_reference(client, fake) -> None:
     assert len(refs) == len(set(refs)) == 600
 
 
-async def test_fetch_all_stops_if_server_ignores_paging_first(client, fake) -> None:
+async def test_fetch_all_raises_if_server_ignores_paging_first(client, fake) -> None:
+    """Wrong page index: raise instead of silently returning a partial list."""
     fake.transactions = [transaction(f"R{i:05d}") for i in range(1200)]
     fake.ignore_paging_first = True
-    txs = await client.fetch_all_booked_transactions(ACCOUNT_ID)
-    assert len(txs) == 500
+    with pytest.raises(ResponseFormatError, match="page index"):
+        await client.fetch_all_booked_transactions(ACCOUNT_ID)
     assert fake.count("GET", TX_PATH) == 2
+
+
+async def test_fetch_all_checks_page_index_before_taking_rows(client, fake) -> None:
+    fake.transactions = [transaction(f"R{i:05d}") for i in range(600)]
+    taken: list[str] = []
+
+    def wrong_page(request: httpx.Request) -> httpx.Response:
+        values = [transaction(f"WRONG{i:03d}") for i in range(100)]
+        return json_response(200, {"paging": {"index": 7, "matches": 600}, "values": values})
+
+    def first_page(request: httpx.Request) -> httpx.Response:
+        return json_response(
+            200, {"paging": {"index": 0, "matches": 600}, "values": fake.transactions[:500]}
+        )
+
+    fake.push(f"GET {TX_PATH}", first_page, wrong_page)
+    with pytest.raises(ResponseFormatError):
+        taken = [t.reference for t in await client.fetch_all_booked_transactions(ACCOUNT_ID)]
+    assert not any(ref.startswith("WRONG") for ref in taken)
+
+
+async def test_fetch_all_repeated_pages_without_references_terminate(client, fake) -> None:
+    """No paging info, paging-first ignored, empty references: must not grow forever."""
+    fake.transactions = [transaction("", amount=f"-{i}.00") for i in range(500)]
+    fake.ignore_paging_first = True
+    fake.omit_paging = True
+    fake.request_budget = len(fake.requests) + 20
+    with pytest.raises(ResponseFormatError, match="no progress"):
+        await client.fetch_all_booked_transactions(ACCOUNT_ID)
+    assert fake.count("GET", TX_PATH) == 2
+
+
+async def test_fetch_all_keeps_identical_rows_without_reference_within_a_page(client, fake) -> None:
+    fake.transactions = [transaction(f"R{i:03d}") for i in range(10)] + [transaction("")] * 2
+    txs = await client.fetch_all_booked_transactions(ACCOUNT_ID)
+    assert len(txs) == 12
+
+
+async def test_fetch_all_has_a_hard_page_limit(client, fake, monkeypatch) -> None:
+    from comdirect_client import client as client_module
+
+    monkeypatch.setattr(client_module, "MAX_PAGES", 3)
+    fake.transactions = [transaction(f"R{i:05d}") for i in range(2000)]
+    with pytest.raises(ResponseFormatError, match="page limit"):
+        await client.fetch_all_booked_transactions(ACCOUNT_ID)
+    assert fake.count("GET", TX_PATH) == 3
 
 
 async def test_fetch_all_without_matches_stops_on_short_page(client, fake) -> None:
@@ -251,8 +298,72 @@ async def test_orders(client, fake) -> None:
 async def test_instrument_lookup(client) -> None:
     instrument = await client.get_instrument("DE0000000001", with_attributes="staticData")
     assert instrument.staticData == {"currency": "EUR", "instrumentType": "SHARE"}
-    with pytest.raises(NotFoundError, match="No instrument"):
+    with pytest.raises(NotFoundError, match="No instrument") as exc:
         await client.get_instrument("UNKNOWN")
+    assert "UNKNOWN" not in str(exc.value)  # no input values in error texts
+
+
+SECRET_VALUE = "DE00SECRET4711"
+
+
+@pytest.mark.parametrize(
+    ("route", "body", "call"),
+    [
+        (BALANCES, {"values": [{}]}, lambda c: c.get_account_balances()),
+        (
+            BALANCES,
+            {"values": [{**balance(), "balance": {"value": SECRET_VALUE}}]},
+            lambda c: c.get_account_balances(),
+        ),
+        (
+            BALANCES,
+            {"values": [{**balance(), "balance": {"value": "NaN", "unit": "EUR"}}]},
+            lambda c: c.get_account_balances(),
+        ),
+        (
+            f"GET {TX_PATH}",
+            {"values": [{**transaction("R1"), "amount": {"value": SECRET_VALUE, "unit": "EUR"}}]},
+            lambda c: c.get_transactions(ACCOUNT_ID),
+        ),
+        (
+            f"GET {TX_PATH}",
+            {"values": [{**transaction("R1"), "transactionType": SECRET_VALUE}]},
+            lambda c: c.get_transactions(ACCOUNT_ID),
+        ),
+        ("GET /api/brokerage/clients/user/v3/depots", {"values": [{}]}, lambda c: c.get_depots()),
+        (
+            "GET /api/brokerage/v3/depots/DEPOT1/positions/POS1",
+            {"depotId": "DEPOT1"},
+            lambda c: c.get_depot_position("DEPOT1", "POS1"),
+        ),
+        (
+            "GET /api/brokerage/v3/orders/ORDER1",
+            {"orderId": "O", "executions": [{"executionId": "E", "executedQuantity": {"x": 1}}]},
+            lambda c: c.get_order("ORDER1"),
+        ),
+        (
+            "GET /api/messages/clients/user/v2/documents",
+            {"values": [{"documentId": "D"}]},
+            lambda c: c.get_documents(),
+        ),
+        (
+            "GET /api/reports/participants/user/v1/allbalances",
+            {"values": [{"productType": "ACCOUNT"}]},
+            lambda c: c.get_all_balances(),
+        ),
+        (
+            "GET /api/brokerage/v1/instruments/DE0000000001",
+            {"values": [{"isin": SECRET_VALUE}]},
+            lambda c: c.get_instrument("DE0000000001"),
+        ),
+    ],
+)
+async def test_malformed_items_raise_response_format_error(client, fake, route, body, call) -> None:
+    fake.push(route, json_response(200, body))
+    with pytest.raises(ResponseFormatError) as exc:
+        await call(client)
+    assert SECRET_VALUE not in str(exc.value)
+    assert exc.value.__cause__ is None or SECRET_VALUE not in str(exc.value.__cause__)
 
 
 async def test_documents(client, fake) -> None:
@@ -277,6 +388,29 @@ async def test_document_json_error_body_is_never_returned_as_document(client, fa
     with pytest.raises(ResponseFormatError) as exc:
         await client.get_document_content("DOC1")
     assert exc.value.message_keys == ["document.gone"]
+
+
+@pytest.mark.parametrize(
+    "content_type", ["application/json", "application/problem+json; charset=utf-8", "text/json"]
+)
+async def test_document_json_is_rejected_even_with_wildcard_accept(
+    client, fake, content_type
+) -> None:
+    fake.push(
+        "GET /api/messages/v2/documents/DOC1",
+        httpx.Response(200, content=b'{"x": 1}', headers={"content-type": content_type}),
+    )
+    with pytest.raises(ResponseFormatError):
+        await client.get_document_content("DOC1", accept="*/*")
+
+
+async def test_document_wildcard_accept_returns_pdf(client, fake) -> None:
+    fake.push(
+        "GET /api/messages/v2/documents/DOC1",
+        httpx.Response(200, content=b"%PDF", headers={"content-type": "application/pdf"}),
+    )
+    content, _ = await client.get_document_content("DOC1", accept="*/*")
+    assert content == b"%PDF"
 
 
 async def test_document_406(client) -> None:

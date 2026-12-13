@@ -832,8 +832,10 @@ async def get_document(
     """Authenticated binary download. Returns ``(content, content_type)``.
 
     Only ``200`` with a content type that matches one of the ``accept``
-    media types counts as success, so a JSON error body can never be
-    returned as a "document".
+    media types counts as success. JSON media types (``application/json``,
+    ``*+json``) are always rejected, even for ``accept="*/*"``: comdirect
+    documents are PDF or HTML (Swagger ``produces``), so a JSON body is an
+    error answer, never a "document".
     """
     response = await send(
         ctx,
@@ -844,11 +846,15 @@ async def get_document(
     )
     raise_for_status(response, expected=_OK, what=what)
     content_type = response.headers.get("content-type", "")
-    media_type = content_type.split(";")[0].strip().lower()
+    media_type = media_type_of(response)
     accepted = {a.split(";")[0].strip().lower() for a in accept.split(",") if a.strip()}
-    if not media_type or (media_type not in accepted and "*/*" not in accepted):
+    if (
+        not media_type
+        or is_json_media_type(media_type)
+        or (media_type not in accepted and "*/*" not in accepted)
+    ):
         raise ResponseFormatError(
-            f"{what}: unexpected content type {media_type or '<none>'!r}",
+            f"{what}: unexpected content type {shown_media_type(media_type)}",
             status_code=response.status_code,
             messages=parse_business_messages(response),
         )

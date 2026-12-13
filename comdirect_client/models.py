@@ -91,8 +91,16 @@ class AmountValue:
     unit: str
 
     @classmethod
-    def from_dict(cls, data: dict[str, str]) -> "AmountValue":
-        return cls(value=Decimal(data["value"]), unit=data["unit"])
+    def from_dict(cls, data: dict[str, Any]) -> "AmountValue":
+        raw, unit = data["value"], data["unit"]
+        if isinstance(raw, bool) or not isinstance(raw, (str, int, float)):
+            raise TypeError("amount value must be a string or number")
+        value = Decimal(str(raw)) if isinstance(raw, float) else Decimal(raw)
+        if not value.is_finite():
+            raise ValueError("amount value must be finite")
+        if not isinstance(unit, str):
+            raise TypeError("amount unit must be a string")
+        return cls(value=value, unit=unit)
 
 
 @dataclass

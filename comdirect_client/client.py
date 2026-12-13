@@ -49,8 +49,11 @@ Concurrency model
 """
 
 import asyncio
+import hashlib
+import json
 import logging
 import math
+import re
 import uuid
 from collections.abc import Iterable
 from datetime import date, datetime, timedelta, timezone
@@ -72,6 +75,7 @@ from comdirect_client.exceptions import (
     ComdirectAPIError,
     NotFoundError,
     RateLimitError,
+    ResponseFormatError,
     ServerError,
     TokenExpiredError,
     TransportError,
@@ -96,6 +100,8 @@ ReauthCallback = Callable[[str], Union[None, Awaitable[None]]]
 QueryValue = Union[str, int, date, None]
 
 MAX_PAGE_SIZE = 500
+# Hard limit for fetch_all_booked_transactions (500 000 rows at full pages).
+MAX_PAGES = 1000
 # Refresh retry policy (see module docstring).
 _REFRESH_MAX_RETRIES = 2
 _REFRESH_RETRY_BASE_DELAY = 1.0
@@ -132,6 +138,47 @@ def _query(pairs: Iterable[tuple[str, QueryValue]]) -> dict[str, str]:
 def _join_attrs(*parts: Optional[str]) -> Optional[str]:
     joined = ",".join(p for p in parts if p)
     return joined or None
+
+
+_FIELD_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
+
+
+def _parse_item(factory: Callable[[dict[str, Any]], T], item: Any, *, what: str) -> T:
+    """Convert one response object into a model.
+
+    Shape problems (missing fields, wrong types, invalid amounts) become a
+    :class:`ResponseFormatError` whose text names at most the missing field
+    — never a value from the response — and has no chained cause.
+    """
+    try:
+        if not isinstance(item, dict):
+            raise TypeError
+        return factory(item)
+    except KeyError as e:
+        key = e.args[0] if e.args else None
+        detail = (
+            f"missing field {key}"
+            if isinstance(key, str) and _FIELD_NAME_RE.match(key)
+            else "missing field"
+        )
+    except (TypeError, ValueError, ArithmeticError, AttributeError) as e:
+        detail = f"invalid value ({type(e).__name__})"
+    raise ResponseFormatError(f"{what}: unexpected item format, {detail}")
+
+
+def _parse_items(
+    factory: Callable[[dict[str, Any]], T], items: Iterable[Any], *, what: str
+) -> list[T]:
+    return [_parse_item(factory, item, what=what) for item in items]
+
+
+def _row_key(item: dict[str, Any]) -> tuple[str, str]:
+    """De-duplication key of a raw transaction row across pages."""
+    reference = item.get("reference")
+    if isinstance(reference, str) and reference:
+        return ("ref", reference)
+    canonical = json.dumps(item, sort_keys=True, separators=(",", ":"), default=str)
+    return ("row", hashlib.sha256(canonical.encode("utf-8")).hexdigest())
 
 
 class ComdirectClient:
@@ -617,7 +664,7 @@ class ComdirectClient:
         values, _ = await self._get_values(
             "/api/banking/clients/user/v2/accounts/balances", what="account balances", params=params
         )
-        balances = [AccountBalance.from_dict(item) for item in values]
+        balances = _parse_items(AccountBalance.from_dict, values, what="account balances")
         logger.info("Retrieved %d account balances", len(balances))
         return balances
 
@@ -647,7 +694,7 @@ class ComdirectClient:
         ``paging_first > 0`` requires ``transaction_state="BOOKED"``. To get
         every booked transaction use :meth:`fetch_all_booked_transactions`.
         """
-        transactions, _ = await self._get_transactions_page(
+        transactions, _, _ = await self._get_transactions_page(
             account_id,
             transaction_state=transaction_state,
             transaction_direction=transaction_direction,
@@ -672,7 +719,7 @@ class ComdirectClient:
         min_booking_date: Optional[Union[str, date]],
         max_booking_date: Optional[Union[str, date]],
         paging_count: Optional[int],
-    ) -> tuple[list[Transaction], dict[str, Any]]:
+    ) -> tuple[list[Transaction], dict[str, Any], list[dict[str, Any]]]:
         if paging_count is not None:
             _require_number("paging_count", paging_count, minimum=1, maximum=MAX_PAGE_SIZE)
         if paging_first is not None:
@@ -697,9 +744,9 @@ class ComdirectClient:
             params=params,
             not_found=AccountNotFoundError,
         )
-        transactions = [Transaction.from_dict(item) for item in values]
+        transactions = _parse_items(Transaction.from_dict, values, what="transactions")
         logger.info("Retrieved %d transactions for account %s", len(transactions), mask(account_id))
-        return transactions, paging
+        return transactions, paging, values
 
     async def fetch_all_booked_transactions(
         self,
@@ -713,17 +760,22 @@ class ComdirectClient:
         ``transactionState=BOOKED``, widen ``min-bookingDate`` and advance
         ``paging-first`` by the number of rows actually received.
 
-        Stops when ``paging.matches`` is reached, a short or empty page
-        arrives, or a page contributes no new transactions (guards against a
-        server that ignores ``paging-first`` — no endless loop). Duplicates
-        across pages (e.g. a booking landing while we page) are removed by
-        ``reference``.
+        Stops when ``paging.matches`` is reached or a short or empty page
+        arrives. Duplicates across pages (e.g. a booking landing while we
+        page) are removed by ``reference``; rows without a reference by their
+        complete content (identical rows within one page are all kept).
+
+        Raises :class:`ResponseFormatError` instead of returning an
+        incomplete list if the server returns a page for another offset
+        (``paging.index``), a page brings no new rows (server ignores
+        ``paging-first``) or more than :data:`MAX_PAGES` pages would be
+        needed.
         """
         all_transactions: list[Transaction] = []
-        seen: set[str] = set()
+        seen: set[tuple[str, str]] = set()
         offset = 0
-        while True:
-            page, paging = await self._get_transactions_page(
+        for _ in range(MAX_PAGES):
+            page, paging, raw_rows = await self._get_transactions_page(
                 account_id,
                 transaction_state="BOOKED",
                 transaction_direction=transaction_direction,
@@ -734,30 +786,36 @@ class ComdirectClient:
                 max_booking_date=None,
                 paging_count=MAX_PAGE_SIZE,
             )
+            index = paging.get("index")
+            if isinstance(index, int) and not isinstance(index, bool) and index != offset:
+                raise ResponseFormatError(
+                    f"transactions: server returned page index {index} for offset {offset}"
+                )
+            if not page:
+                return all_transactions
+            page_keys: set[tuple[str, str]] = set()
             new = 0
-            for tx in page:
-                if tx.reference:
-                    if tx.reference in seen:
-                        continue
-                    seen.add(tx.reference)
+            for tx, row in zip(page, raw_rows):
+                key = _row_key(row)
+                if key in seen or (key[0] == "ref" and key in page_keys):
+                    continue
+                page_keys.add(key)
                 all_transactions.append(tx)
                 new += 1
-            index = paging.get("index")
-            if isinstance(index, int) and index != offset:
-                logger.warning(
-                    "Server returned page index %d for requested offset %d; stopping", index, offset
+            if new == 0:
+                raise ResponseFormatError(
+                    f"transactions: page at offset {offset} made no progress "
+                    "(server ignores paging-first?)"
                 )
-                break
-            if not page or new == 0:
-                break
+            seen |= page_keys
             offset += len(page)
             matches = paging.get("matches")
             if isinstance(matches, int) and not isinstance(matches, bool):
                 if offset >= matches:
-                    break
+                    return all_transactions
             elif len(page) < MAX_PAGE_SIZE:
-                break
-        return all_transactions
+                return all_transactions
+        raise ResponseFormatError(f"transactions: page limit ({MAX_PAGES}) reached")
 
     # ------------------------------------------------------------------
     # Brokerage endpoints (read-only)
@@ -766,7 +824,7 @@ class ComdirectClient:
     async def get_depots(self) -> list[Depot]:
         """Return the customer's depots (securities accounts)."""
         values, _ = await self._get_values("/api/brokerage/clients/user/v3/depots", what="depots")
-        return [Depot.from_dict(item) for item in values]
+        return _parse_items(Depot.from_dict, values, what="depots")
 
     async def get_depot_positions(
         self,
@@ -789,7 +847,7 @@ class ComdirectClient:
             what="depot positions",
             params=params,
         )
-        return [DepotPosition.from_dict(item) for item in values]
+        return _parse_items(DepotPosition.from_dict, values, what="depot positions")
 
     async def get_depot_position(
         self,
@@ -804,7 +862,7 @@ class ComdirectClient:
             what="depot position",
             params=_query([("with-attr", "instrument" if with_instrument else None)]),
         )
-        return DepotPosition.from_dict(http_api.require_object(data, what="depot position"))
+        return _parse_item(DepotPosition.from_dict, data, what="depot position")
 
     async def get_depot_transactions(
         self,
@@ -848,7 +906,7 @@ class ComdirectClient:
             what="depot transactions",
             params=params,
         )
-        return [DepotTransaction.from_dict(item) for item in values]
+        return _parse_items(DepotTransaction.from_dict, values, what="depot transactions")
 
     async def get_depot_orders(
         self,
@@ -886,14 +944,14 @@ class ComdirectClient:
             what="depot orders",
             params=params,
         )
-        return [Order.from_dict(item) for item in values]
+        return _parse_items(Order.from_dict, values, what="depot orders")
 
     async def get_order(self, order_id: str) -> Order:
         """Return one order, including all executions."""
         data = await self._get_json(
             f"/api/brokerage/v3/orders/{http_api.quote_segment(order_id)}", what="order"
         )
-        return Order.from_dict(http_api.require_object(data, what="order"))
+        return _parse_item(Order.from_dict, data, what="order")
 
     async def get_instrument(
         self,
@@ -912,8 +970,8 @@ class ComdirectClient:
             params=_query([("with-attr", with_attributes)]),
         )
         if not values:
-            raise NotFoundError(f"No instrument found for {instrument_id!r}")
-        return Instrument.from_dict(values[0])
+            raise NotFoundError("No instrument found for the given identifier")
+        return _parse_item(Instrument.from_dict, values[0], what="instrument")
 
     # ------------------------------------------------------------------
     # Messages / documents
@@ -944,7 +1002,7 @@ class ComdirectClient:
         values, _ = await self._get_values(
             "/api/messages/clients/user/v2/documents", what="documents", params=params
         )
-        return [Document.from_dict(item) for item in values]
+        return _parse_items(Document.from_dict, values, what="documents")
 
     async def get_document_content(
         self,
@@ -998,7 +1056,7 @@ class ComdirectClient:
         values, _ = await self._get_values(
             "/api/reports/participants/user/v1/allbalances", what="all balances", params=params
         )
-        return [ProductBalance.from_dict(item) for item in values]
+        return _parse_items(ProductBalance.from_dict, values, what="all balances")
 
     # ------------------------------------------------------------------
     # Token state helpers
