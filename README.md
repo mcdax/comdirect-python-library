@@ -59,7 +59,7 @@ wrapped (yet): the single-account balance endpoint, order dimensions
 pip install comdirect-client
 ```
 
-Requires Python 3.11+. Sole runtime dependency is `httpx` (0.27 or 0.28). The
+Requires Python 3.11+. Sole runtime dependency is `httpx` (0.27 to 0.29). The
 package ships type information (`py.typed`).
 
 For development:
